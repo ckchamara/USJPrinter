@@ -1,0 +1,20 @@
+{
+  "itUnitTitle": "Centre for IT Services (CITS) - University of Sri Jayewardenepura",
+  "department": "Department of Computer Science",
+  "printers": [
+    {
+      "displayName": "Department Office Printer",
+      "modelLabel": "Canon iR2425",
+      "ipAddress": "10.32.184.101",
+      "driverName": "Canon Generic Plus PCL6",
+      "infRelativePath": "Drivers\\Canon_iR2425\\CNP60MA64.INF"
+    },
+    {
+      "displayName": "Exam Room Printer",
+      "modelLabel": "Konica Minolta bizhub 266i",
+      "ipAddress": "10.32.184.102",
+      "driverName": "KONICA MINOLTA 367/287/227 PCL6",
+      "infRelativePath": "Drivers\\Konica_266i\\KOAWWJ__.inf"
+    }
+  ]
+}
