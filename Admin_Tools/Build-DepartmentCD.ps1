@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     CITS Admin Department Printer CD Builder (Windows 10/11 64-bit).
@@ -549,6 +549,23 @@ function Get-DepartmentOutputFolderPath {
     return (Join-Path $Script:AdminRoot $folderName)
 }
 
+function Format-PrinterDisplayName {
+    param(
+        [AllowEmptyString()]
+        [string]$LocationName
+    )
+
+    if ([string]::IsNullOrWhiteSpace($LocationName)) {
+        return ''
+    }
+
+    $trimmed = $LocationName.Trim()
+    if ($trimmed -match '(?i)(^|\s)Printer$') {
+        return $trimmed
+    }
+    return "$trimmed Printer"
+}
+
 function Clear-HiddenReadOnlyAttribute {
     param(
         [Parameter(Mandatory = $true)]
@@ -699,6 +716,179 @@ function New-DepartmentCdIso {
     }
 }
 
+function Get-UsjDepartmentSuggestions {
+    $rawItems = @(
+        # Faculties (11)
+        'Faculty of Allied Health Sciences',
+        'Faculty of Applied Sciences',
+        'Faculty of Computing',
+        'Faculty of Dental Sciences',
+        'Faculty of Engineering',
+        'Faculty of Graduate Studies',
+        'Faculty of Humanities and Social Sciences',
+        'Faculty of Management Studies and Commerce',
+        'Faculty of Medical Sciences',
+        'Faculty of Technology',
+        'Faculty of Urban and Aquatic Bioresources',
+
+        # Faculty of Humanities and Social Sciences (FHSS)
+        'Department of Anthropology',
+        'Department of Criminology and Criminal Justice',
+        'Department of Economics',
+        'Department of English and Linguistics',
+        'Department of English Language Teaching',
+        'Department of Geography',
+        'Department of History and Archaeology',
+        'Department of Information and Communication Technology (FHSS)',
+        'Department of Languages, Cultural Studies and Performing Arts',
+        'Department of Music and Creative Technology',
+        'Department of Pali and Buddhist Studies',
+        'Department of Philosophy and Psychology',
+        'Department of Political Science',
+        'Department of Sinhala and Mass Communication',
+        'Department of Social Statistics',
+        'Department of Sociology',
+
+        # Faculty of Applied Sciences (FAS)
+        'Department of Botany',
+        'Department of Chemistry',
+        'Department of Computer Science',
+        'Department of Food Science and Technology',
+        'Department of Forestry and Environmental Science',
+        'Department of Mathematics',
+        'Department of Physics',
+        'Department of Polymer Science',
+        'Department of Sports Science',
+        'Department of Statistics',
+        'Department of Zoology',
+        'Genetics and Molecular Biology Unit',
+
+        # Faculty of Management Studies and Commerce (FMSC)
+        'Department of Accounting',
+        'Department of Business Administration',
+        'Department of Business Economics',
+        'Department of Commerce',
+        'Department of Decision Sciences',
+        'Department of Entrepreneurship',
+        'Department of Estate Management and Valuation',
+        'Department of Finance',
+        'Department of Human Resource Management',
+        'Department of Information Technology',
+        'Department of Marketing Management',
+        'Department of Public Administration',
+
+        # Faculty of Medical Sciences (FMS)
+        'Department of Anatomy',
+        'Department of Biochemistry',
+        'Department of Community Medicine',
+        'Department of Family Medicine',
+        'Department of Forensic Medicine',
+        'Department of Immunology and Molecular Medicine',
+        'Department of Medical Education',
+        'Department of Medicine',
+        'Department of Microbiology',
+        'Department of Obstetrics and Gynaecology',
+        'Department of Paediatrics',
+        'Department of Parasitology',
+        'Department of Pathology',
+        'Department of Pharmacology',
+        'Department of Physiology',
+        'Department of Psychiatry',
+        'Department of Surgery',
+
+        # Faculty of Technology (FOT)
+        'Department of Biosystems Technology',
+        'Department of Civil and Environmental Technology',
+        'Department of Information and Communication Technology (FOT)',
+        'Department of Materials and Mechanical Technology',
+        'Department of Science for Technology',
+
+        # Faculty of Engineering (FOE)
+        'Department of Civil Engineering',
+        'Department of Computer Engineering',
+        'Department of Electrical and Electronic Engineering',
+        'Department of Interdisciplinary Studies',
+        'Department of Mechanical Engineering',
+
+        # Faculty of Computing (FOC)
+        'Department of Information Systems Engineering and Informatics',
+        'Department of Knowledge Engineering and Communication',
+        'Department of Scientific Computing',
+
+        # Faculty of Allied Health Sciences (FAHS)
+        'Department of Basic Sciences (FAHS)',
+        'Department of Medical Laboratory Sciences',
+        'Department of Nursing and Midwifery',
+        'Department of Optometry',
+        'Department of Pharmacy and Pharmaceutical Sciences',
+
+        # Faculty of Dental Sciences (FDS)
+        'Department of Basic Sciences (FDS)',
+        'Department of Community Dental Health',
+        'Department of Oral Medicine and Periodontology',
+        'Department of Oral Pathology',
+        'Department of Oral and Maxillofacial Surgery',
+        'Department of Prosthetic Dentistry',
+        'Department of Restorative Dentistry',
+
+        # Faculty of Urban and Aquatic Bioresources (FUAB)
+        'Department of Aquatic Bioresources',
+        'Department of Multidisciplinary Studies',
+        'Department of Urban Bioresources',
+
+        # Administration, Branches, Centres & Units
+        'Office of the Vice-Chancellor',
+        'Office of the Registrar',
+        'Board and Council Secretariat',
+        'General Administration Division',
+        'Academic Establishment Division',
+        'Non-Academic Establishment Division',
+        'Academic Student Affairs, Publications and Examinations Division',
+        'Examinations Branch',
+        'Student Registration Branch',
+        'Student Welfare Division',
+        'Mahapola and Bursary Branch',
+        'Hostel Administration Branch',
+        "Finance Division (Bursar's Office)",
+        'Accounts Branch',
+        'Payments Branch',
+        'Salaries and Wages Branch',
+        'Supplies and Procurement Division',
+        'Stores Division',
+        'Internal Audit Division',
+        'Legal and Documentation Division',
+        'Capital Works and Planning Division',
+        'Maintenance Division',
+        'Landscape and Grounds Division',
+        'Security Division',
+        'Transport Division',
+        'Postal and Dispatch Branch',
+        'Main Library',
+        'Medical Centre',
+        'Department of Physical Education',
+        'Centre for IT Services (CITS)',
+        'External Degrees and Extension Courses Unit (EDECU)',
+        'Staff Development Centre (SDC)',
+        'Career Guidance Unit (CGU)',
+        'Quality Assurance Council (QAC)',
+        'Research Council',
+        'International Affairs Division',
+        'Media Unit',
+        'Counselling Unit',
+        'Statistics and Planning Unit'
+    )
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $rawItems) {
+        if (-not [string]::IsNullOrWhiteSpace($item) -and $seen.Add($item)) {
+            $list.Add($item)
+        }
+    }
+    $sorted = @($list | Sort-Object)
+    return [string[]]$sorted
+}
+
 if ($SkipGui) {
     return
 }
@@ -709,6 +899,8 @@ if ($SkipGui) {
 $Script:ConfiguredPrinters = New-Object System.Collections.Generic.List[PSCustomObject]
 $Script:LogoPreviewBitmap = $null
 $Script:EditingIndex = -1
+$Script:SuppressDeptSuggest = $false
+$Script:UsjDepartmentList = @(Get-UsjDepartmentSuggestions)
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'CITS Admin Tool - Department Printer CD Builder'
@@ -768,6 +960,16 @@ $txtDept.Location = New-Object System.Drawing.Point(700, 63)
 $txtDept.Size = New-Object System.Drawing.Size(216, 24)
 $txtDept.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $grpHeader.Controls.Add($txtDept)
+$toolTip.SetToolTip($txtDept, 'Start typing any USJ academic department, faculty, or administrative division for suggestions')
+
+$lstDeptSuggest = New-Object System.Windows.Forms.ListBox
+$lstDeptSuggest.Visible = $false
+$lstDeptSuggest.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$lstDeptSuggest.BackColor = [System.Drawing.Color]::White
+$lstDeptSuggest.ForeColor = [System.Drawing.Color]::FromArgb(24, 28, 34)
+$lstDeptSuggest.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$lstDeptSuggest.IntegralHeight = $false
+$form.Controls.Add($lstDeptSuggest)
 
 $lblLogo = New-Object System.Windows.Forms.Label
 $lblLogo.Text = 'Logo File (PNG):'
@@ -812,11 +1014,45 @@ $lblDispName.Location = New-Object System.Drawing.Point(16, 28)
 $lblDispName.Size = New-Object System.Drawing.Size(115, 22)
 $grpPrinter.Controls.Add($lblDispName)
 
+$pnlDispName = New-Object System.Windows.Forms.Panel
+$pnlDispName.Location = New-Object System.Drawing.Point(135, 25)
+$pnlDispName.Size = New-Object System.Drawing.Size(220, 24)
+$pnlDispName.BackColor = [System.Drawing.Color]::White
+$pnlDispName.Cursor = [System.Windows.Forms.Cursors]::IBeam
+$pnlDispName.Add_Paint({
+    param($s, $e)
+    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(130, 135, 144), 1)
+    try {
+        $e.Graphics.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1)
+    }
+    finally {
+        $pen.Dispose()
+    }
+})
+$grpPrinter.Controls.Add($pnlDispName)
+
+$lblPrinterSuffix = New-Object System.Windows.Forms.Label
+$lblPrinterSuffix.Dock = [System.Windows.Forms.DockStyle]::Right
+$lblPrinterSuffix.Width = 52
+$lblPrinterSuffix.Text = 'Printer'
+$lblPrinterSuffix.ForeColor = [System.Drawing.Color]::FromArgb(145, 152, 160)
+$lblPrinterSuffix.BackColor = [System.Drawing.Color]::White
+$lblPrinterSuffix.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+$lblPrinterSuffix.Cursor = [System.Windows.Forms.Cursors]::IBeam
+$pnlDispName.Controls.Add($lblPrinterSuffix)
+
 $txtDispName = New-Object System.Windows.Forms.TextBox
-$txtDispName.Location = New-Object System.Drawing.Point(135, 25)
-$txtDispName.Size = New-Object System.Drawing.Size(220, 24)
-$grpPrinter.Controls.Add($txtDispName)
-$toolTip.SetToolTip($txtDispName, 'Example: Department Office, Exam Room, Instructor Room')
+$txtDispName.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+$txtDispName.BackColor = [System.Drawing.Color]::White
+$txtDispName.Location = New-Object System.Drawing.Point(5, 4)
+$txtDispName.Size = New-Object System.Drawing.Size(160, 17)
+$txtDispName.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+$pnlDispName.Controls.Add($txtDispName)
+
+$pnlDispName.Add_Click({ $txtDispName.Focus() })
+$lblPrinterSuffix.Add_Click({ $txtDispName.Focus() })
+$toolTip.SetToolTip($txtDispName, 'Example: Department Office, Exam Room (" Printer" is added automatically)')
+$toolTip.SetToolTip($lblPrinterSuffix, 'Automatically appended after your Printer Location.')
 
 $lblModel = New-Object System.Windows.Forms.Label
 $lblModel.Text = 'Model Label:'
@@ -827,8 +1063,28 @@ $grpPrinter.Controls.Add($lblModel)
 $txtModel = New-Object System.Windows.Forms.TextBox
 $txtModel.Location = New-Object System.Drawing.Point(466, 25)
 $txtModel.Size = New-Object System.Drawing.Size(190, 24)
+$modelSuggestions = New-Object System.Windows.Forms.AutoCompleteStringCollection
+[void]$modelSuggestions.AddRange([string[]]@(
+    'Brother ', 'Brother DCP-', 'Brother HL-', 'Brother MFC-',
+    'Canon ', 'Canon imageCLASS ', 'Canon imageRUNNER ', 'Canon iR',
+    'Epson ', 'Epson EcoTank ', 'Epson WorkForce ',
+    'Fuji Xerox ', 'Fuji Xerox DocuCentre ', 'Fujifilm Apeos ',
+    'HP ', 'HP Color LaserJet ', 'HP LaserJet ', 'HP OfficeJet ',
+    'Konica Minolta ', 'Konica Minolta bizhub ',
+    'Kyocera ', 'Kyocera ECOSYS ', 'Kyocera TASKalfa ',
+    'Lexmark ', 'Lexmark MS', 'Lexmark MX',
+    'OKI ', 'Pantum ',
+    'Ricoh ', 'Ricoh IM ', 'Ricoh MP ', 'Ricoh SP ',
+    'Samsung ', 'Samsung ProXpress ', 'Samsung Xpress ',
+    'Sharp ', 'Sharp BP-', 'Sharp MX-',
+    'Toshiba ', 'Toshiba e-STUDIO ',
+    'Xerox ', 'Xerox AltaLink ', 'Xerox VersaLink ', 'Xerox WorkCentre '
+))
+$txtModel.AutoCompleteMode = [System.Windows.Forms.AutoCompleteMode]::Suggest
+$txtModel.AutoCompleteSource = [System.Windows.Forms.AutoCompleteSource]::CustomSource
+$txtModel.AutoCompleteCustomSource = $modelSuggestions
 $grpPrinter.Controls.Add($txtModel)
-$toolTip.SetToolTip($txtModel, 'Example: Canon iR2425')
+$toolTip.SetToolTip($txtModel, 'Example: Canon iR2425 (type a brand name for suggestions)')
 
 $lblIp = New-Object System.Windows.Forms.Label
 $lblIp.Text = 'IPv4 Address:'
@@ -840,6 +1096,11 @@ $txtIp = New-Object System.Windows.Forms.TextBox
 $txtIp.Location = New-Object System.Drawing.Point(764, 25)
 $txtIp.Size = New-Object System.Drawing.Size(152, 24)
 $txtIp.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+$ipSuggestions = New-Object System.Windows.Forms.AutoCompleteStringCollection
+[void]$ipSuggestions.Add('10.32.')
+$txtIp.AutoCompleteMode = [System.Windows.Forms.AutoCompleteMode]::SuggestAppend
+$txtIp.AutoCompleteSource = [System.Windows.Forms.AutoCompleteSource]::CustomSource
+$txtIp.AutoCompleteCustomSource = $ipSuggestions
 $grpPrinter.Controls.Add($txtIp)
 $toolTip.SetToolTip($txtIp, 'Strict IPv4 address (e.g., 10.32.184.101)')
 
@@ -1167,7 +1428,7 @@ function Begin-EditSelectedPrinter {
     $sel = $Script:ConfiguredPrinters[$idx]
 
     $Script:EditingIndex = $idx
-    $txtDispName.Text = $sel.displayName
+    $txtDispName.Text = [System.Text.RegularExpressions.Regex]::Replace([string]$sel.displayName, '(?i)\s+Printer$', '')
     $txtModel.Text = $sel.modelLabel
     $txtIp.Text = $sel.ipAddress
     $txtInfPath.Text = $sel.infFullPath
@@ -1196,6 +1457,144 @@ if (Test-Path -LiteralPath $defaultLogo -PathType Leaf) {
     Update-LogoPreview -Path $defaultLogo
 }
 Update-CapacityMonitor
+
+function Commit-DepartmentSuggestion {
+    if ($lstDeptSuggest.SelectedIndex -lt 0) {
+        return
+    }
+    $chosen = [string]$lstDeptSuggest.SelectedItem
+    $Script:SuppressDeptSuggest = $true
+    try {
+        $txtDept.Text = $chosen
+        $txtDept.SelectionStart = $txtDept.Text.Length
+        $txtDept.SelectionLength = 0
+    }
+    finally {
+        $Script:SuppressDeptSuggest = $false
+    }
+    $lstDeptSuggest.Visible = $false
+}
+
+$txtDept.Add_TextChanged({
+    if ($Script:SuppressDeptSuggest) {
+        return
+    }
+    $q = $txtDept.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($q)) {
+        $lstDeptSuggest.Visible = $false
+        return
+    }
+
+    $startsWithMatches = New-Object System.Collections.Generic.List[string]
+    $containsMatches = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $Script:UsjDepartmentList) {
+        $idx = $item.IndexOf($q, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($idx -eq 0) {
+            $startsWithMatches.Add($item)
+        }
+        elseif ($idx -gt 0) {
+            $containsMatches.Add($item)
+        }
+    }
+
+    $lstDeptSuggest.BeginUpdate()
+    try {
+        $lstDeptSuggest.Items.Clear()
+        foreach ($m in $startsWithMatches) { [void]$lstDeptSuggest.Items.Add($m) }
+        foreach ($m in $containsMatches) { [void]$lstDeptSuggest.Items.Add($m) }
+    }
+    finally {
+        $lstDeptSuggest.EndUpdate()
+    }
+
+    if ($lstDeptSuggest.Items.Count -eq 0) {
+        $lstDeptSuggest.Visible = $false
+        return
+    }
+
+    $lstDeptSuggest.SelectedIndex = 0
+    $screenBottomRight = $txtDept.Parent.PointToScreen((New-Object System.Drawing.Point($txtDept.Right, $txtDept.Bottom)))
+    $clientBottomRight = $form.PointToClient($screenBottomRight)
+    $dropWidth = [Math]::Max(380, $txtDept.Width)
+    $dropX = [Math]::Max(14, $clientBottomRight.X - $dropWidth)
+    $dropY = $clientBottomRight.Y + 2
+    $visibleRows = [Math]::Min(8, $lstDeptSuggest.Items.Count)
+    $dropHeight = ($visibleRows * $lstDeptSuggest.ItemHeight) + 6
+
+    $lstDeptSuggest.Location = New-Object System.Drawing.Point($dropX, $dropY)
+    $lstDeptSuggest.Size = New-Object System.Drawing.Size($dropWidth, $dropHeight)
+    $lstDeptSuggest.Visible = $true
+    $lstDeptSuggest.BringToFront()
+})
+
+$txtDept.Add_KeyDown({
+    param($sender, $e)
+    if (-not $lstDeptSuggest.Visible -or $lstDeptSuggest.Items.Count -eq 0) {
+        return
+    }
+    switch ($e.KeyCode) {
+        ([System.Windows.Forms.Keys]::Down) {
+            $next = $lstDeptSuggest.SelectedIndex + 1
+            if ($next -ge $lstDeptSuggest.Items.Count) { $next = $lstDeptSuggest.Items.Count - 1 }
+            $lstDeptSuggest.SelectedIndex = $next
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
+        ([System.Windows.Forms.Keys]::Up) {
+            $prev = $lstDeptSuggest.SelectedIndex - 1
+            if ($prev -lt 0) { $prev = 0 }
+            $lstDeptSuggest.SelectedIndex = $prev
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
+        ([System.Windows.Forms.Keys]::Enter) {
+            Commit-DepartmentSuggestion
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
+        ([System.Windows.Forms.Keys]::Tab) {
+            Commit-DepartmentSuggestion
+        }
+        ([System.Windows.Forms.Keys]::Escape) {
+            $lstDeptSuggest.Visible = $false
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
+    }
+})
+
+$txtDept.Add_LostFocus({
+    if (-not $lstDeptSuggest.Focused) {
+        $lstDeptSuggest.Visible = $false
+    }
+})
+
+$lstDeptSuggest.Add_LostFocus({
+    if (-not $txtDept.Focused) {
+        $lstDeptSuggest.Visible = $false
+    }
+})
+
+$lstDeptSuggest.Add_MouseClick({
+    Commit-DepartmentSuggestion
+    $txtDept.Focus()
+})
+
+$lstDeptSuggest.Add_KeyDown({
+    param($sender, $e)
+    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+        Commit-DepartmentSuggestion
+        $txtDept.Focus()
+        $e.SuppressKeyPress = $true
+        $e.Handled = $true
+    }
+    elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+        $lstDeptSuggest.Visible = $false
+        $txtDept.Focus()
+        $e.SuppressKeyPress = $true
+        $e.Handled = $true
+    }
+})
 
 $btnBrowseLogo.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
@@ -1275,6 +1674,7 @@ $btnAddPrinter.Add_Click({
         $txtDispName.Focus()
         return
     }
+    $dispName = Format-PrinterDisplayName -LocationName $dispName
     if ([string]::IsNullOrWhiteSpace($modelLabel)) {
         [System.Windows.Forms.MessageBox]::Show('Please enter a Friendly Model Label.', 'Validation Error', 'OK', 'Warning') | Out-Null
         $txtModel.Focus()
@@ -1390,7 +1790,14 @@ $btnLoadJson.Add_Click({
         $txtItUnit.Text = [string]$loaded.itUnitTitle
     }
     if ($loaded.PSObject.Properties['department']) {
-        $txtDept.Text = [string]$loaded.department
+        $Script:SuppressDeptSuggest = $true
+        try {
+            $txtDept.Text = [string]$loaded.department
+        }
+        finally {
+            $Script:SuppressDeptSuggest = $false
+        }
+        $lstDeptSuggest.Visible = $false
     }
 
     $adjLogo = Join-Path $jsonDir 'logo.png'
