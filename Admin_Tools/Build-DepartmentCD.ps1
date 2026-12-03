@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     CITS Admin Department Printer CD Builder (Windows 10/11 64-bit).
@@ -549,6 +549,26 @@ function Get-DepartmentOutputFolderPath {
     return (Join-Path $Script:AdminRoot $folderName)
 }
 
+function ConvertTo-CapitalizedWords {
+    param(
+        [AllowEmptyString()]
+        [string]$Text
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return ''
+    }
+
+    return [System.Text.RegularExpressions.Regex]::Replace(
+        $Text,
+        '(^|[\s\-\/\(])([a-z])',
+        {
+            param($m)
+            return ($m.Groups[1].Value + $m.Groups[2].Value.ToUpperInvariant())
+        }
+    )
+}
+
 function Format-PrinterDisplayName {
     param(
         [AllowEmptyString()]
@@ -559,7 +579,7 @@ function Format-PrinterDisplayName {
         return ''
     }
 
-    $trimmed = $LocationName.Trim()
+    $trimmed = (ConvertTo-CapitalizedWords -Text $LocationName.Trim())
     if ($trimmed -match '(?i)(^|\s)Printer$') {
         return $trimmed
     }
@@ -900,6 +920,7 @@ $Script:ConfiguredPrinters = New-Object System.Collections.Generic.List[PSCustom
 $Script:LogoPreviewBitmap = $null
 $Script:EditingIndex = -1
 $Script:SuppressDeptSuggest = $false
+$Script:IsFormattingLocation = $false
 $Script:UsjDepartmentList = @(Get-UsjDepartmentSuggestions)
 
 $form = New-Object System.Windows.Forms.Form
@@ -1051,6 +1072,26 @@ $pnlDispName.Controls.Add($txtDispName)
 
 $pnlDispName.Add_Click({ $txtDispName.Focus() })
 $lblPrinterSuffix.Add_Click({ $txtDispName.Focus() })
+$txtDispName.Add_TextChanged({
+    if ($Script:IsFormattingLocation) {
+        return
+    }
+    $raw = $txtDispName.Text
+    $formatted = ConvertTo-CapitalizedWords -Text $raw
+    if ($formatted -cne $raw) {
+        $Script:IsFormattingLocation = $true
+        try {
+            $selStart = $txtDispName.SelectionStart
+            $selLen = $txtDispName.SelectionLength
+            $txtDispName.Text = $formatted
+            $txtDispName.SelectionStart = [Math]::Min($selStart, $txtDispName.Text.Length)
+            $txtDispName.SelectionLength = $selLen
+        }
+        finally {
+            $Script:IsFormattingLocation = $false
+        }
+    }
+})
 $toolTip.SetToolTip($txtDispName, 'Example: Department Office, Exam Room (" Printer" is added automatically)')
 $toolTip.SetToolTip($lblPrinterSuffix, 'Automatically appended after your Printer Location.')
 
