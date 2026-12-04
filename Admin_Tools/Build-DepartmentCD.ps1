@@ -1,12 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    CITS Admin Department Printer CD Builder (Windows 10/11 64-bit).
+    CITS Admin Department Printer DVD Builder (Windows 10/11 64-bit).
 .DESCRIPTION
     WinForms GUI utility for IT officers to assemble ready-to-burn department
-    printer installation CD folders and .ISO images, parse 64-bit printer driver
-    .INF files, validate IPv4 addresses, deduplicate shared driver folders, and
-    emit UTF-8 (no BOM) printers.json packages into _System\.
+    printer installation DVD folders and .ISO images, parse 64-bit printer driver
+    .INF files, import printers installed on the reference PC, validate IPv4
+    addresses, deduplicate shared driver folders, and emit UTF-8 (no BOM)
+    printers.json packages into _System\.
 #>
 
 param(
@@ -454,13 +455,33 @@ function ConvertTo-DepartmentPrintersJson {
     $printerList = New-Object System.Collections.Generic.List[object]
     foreach ($p in $Printers) {
         if ($null -eq $p) { continue }
-        $printerList.Add([ordered]@{
+        $isBuiltIn = $false
+        if ($p.PSObject.Properties['isBuiltIn'] -and [bool]$p.isBuiltIn) {
+            $isBuiltIn = $true
+        }
+        elseif ($p.PSObject.Properties['infRelativePath'] -and ([string]$p.infRelativePath).Trim().Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $isBuiltIn = $true
+        }
+
+        $itemHash = [ordered]@{
             displayName     = [string]$p.displayName
             modelLabel      = [string]$p.modelLabel
             ipAddress       = [string]$p.ipAddress
             driverName      = [string]$p.driverName
-            infRelativePath = [string]$p.infRelativePath
-        })
+            infRelativePath = $(if ($isBuiltIn) { 'BUILTIN' } else { [string]$p.infRelativePath })
+        }
+
+        if ($isBuiltIn) {
+            $itemHash['isBuiltIn'] = $true
+        }
+        if ($p.PSObject.Properties['portNumber']) {
+            $pNum = 0
+            if ([int]::TryParse([string]$p.portNumber, [ref]$pNum) -and $pNum -ge 1 -and $pNum -le 65535 -and $pNum -ne 9100) {
+                $itemHash['portNumber'] = $pNum
+            }
+        }
+
+        $printerList.Add($itemHash)
     }
 
     $payload = [ordered]@{
@@ -513,6 +534,541 @@ function Get-SanitizedFolderName {
         return $Fallback
     }
     return $clean
+}
+
+function Get-ShortDriverFolderName {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [string]$Fallback = 'Driver',
+        [int]$MaxLength = 32
+    )
+
+    $stripped = [System.Text.RegularExpressions.Regex]::Replace(
+        $Name.Trim(),
+        '(?i)\.inf_(amd64|x86|arm64)_[0-9a-f]+$',
+        ''
+    )
+    $stripped = [System.Text.RegularExpressions.Regex]::Replace($stripped, '(?i)\.inf$', '')
+    $clean = Get-SanitizedFolderName -Name $stripped -Fallback $Fallback
+    if ($clean.Length -gt $MaxLength) {
+        $clean = $clean.Substring(0, $MaxLength).Trim('_', '.')
+        if ([string]::IsNullOrWhiteSpace($clean)) {
+            return $Fallback
+        }
+    }
+    return $clean
+}
+
+function Get-PrinterDefaultPaperSize {
+    param(
+        [string]$PrinterName = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($PrinterName)) {
+        return ''
+    }
+
+    try {
+        $ps = New-Object System.Drawing.Printing.PrinterSettings
+        $ps.PrinterName = $PrinterName
+        if ($ps.IsValid -and $null -ne $ps.DefaultPageSettings -and $null -ne $ps.DefaultPageSettings.PaperSize) {
+            $paper = $ps.DefaultPageSettings.PaperSize
+            $kindStr = [string]$paper.Kind
+            if (-not [string]::IsNullOrWhiteSpace($kindStr) -and -not $kindStr.Equals('Custom', [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $kindStr
+            }
+            $nameStr = ([string]$paper.PaperName).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($nameStr)) {
+                return $nameStr
+            }
+        }
+    }
+    catch {
+        # Ignore GDI printer settings lookup failures
+    }
+
+    try {
+        $cfg = Get-PrintConfiguration -PrinterName $PrinterName -ErrorAction SilentlyContinue
+        if ($null -ne $cfg -and $cfg.PSObject.Properties['PaperSize'] -and -not [string]::IsNullOrWhiteSpace([string]$cfg.PaperSize)) {
+            return [string]$cfg.PaperSize
+        }
+    }
+    catch {
+        # Ignore CIM configuration lookup failures
+    }
+
+    return ''
+}
+
+function Get-LocalInstalledPrintersInfo {
+    $results = New-Object System.Collections.Generic.List[object]
+
+    $allPrinters = @()
+    $allPorts = @()
+    $allDrivers = @()
+    try { $allPrinters = @(Get-Printer -ErrorAction SilentlyContinue | Sort-Object Name) } catch { $allPrinters = @() }
+    try { $allPorts = @(Get-PrinterPort -ErrorAction SilentlyContinue) } catch { $allPorts = @() }
+    try { $allDrivers = @(Get-PrinterDriver -ErrorAction SilentlyContinue) } catch { $allDrivers = @() }
+
+    if ($allPrinters.Count -eq 0) {
+        try {
+            $regPrinters = New-Object System.Collections.Generic.List[object]
+            foreach ($rk in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Print\Printers' -ErrorAction SilentlyContinue)) {
+                if ($null -eq $rk -or [string]$rk.PSChildName -match '^S-1-5-') { continue }
+                $props = Get-ItemProperty -LiteralPath $rk.PSPath -ErrorAction SilentlyContinue
+                if ($null -eq $props -or -not $props.PSObject.Properties['Name']) { continue }
+                $rName = [string]$props.Name
+                if ([string]::IsNullOrWhiteSpace($rName)) { continue }
+                $rPort = if ($props.PSObject.Properties['Port']) { [string]$props.Port } else { '' }
+                $rDrv = if ($props.PSObject.Properties['Printer Driver']) { [string]$props.'Printer Driver' } else { '' }
+                $regPrinters.Add([PSCustomObject]@{
+                    Name       = $rName
+                    PortName   = $rPort
+                    DriverName = $rDrv
+                    Type       = 'Local'
+                })
+            }
+            $allPrinters = @($regPrinters | Sort-Object Name)
+        }
+        catch {
+            $allPrinters = @()
+        }
+    }
+
+    $portsByName = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($pt in $allPorts) {
+        if ($null -ne $pt -and -not [string]::IsNullOrWhiteSpace([string]$pt.Name)) {
+            $portsByName[[string]$pt.Name] = $pt
+        }
+    }
+
+    if ($portsByName.Count -eq 0) {
+        try {
+            foreach ($pk in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors\Standard TCP/IP Port\Ports' -ErrorAction SilentlyContinue)) {
+                if ($null -eq $pk -or [string]::IsNullOrWhiteSpace([string]$pk.PSChildName)) { continue }
+                $pProps = Get-ItemProperty -LiteralPath $pk.PSPath -ErrorAction SilentlyContinue
+                if ($null -eq $pProps) { continue }
+                $rHost = if ($pProps.PSObject.Properties['HostName']) { ([string]$pProps.HostName).Trim() } else { '' }
+                $rIp = if ($pProps.PSObject.Properties['IPAddress']) { ([string]$pProps.IPAddress).Trim() } else { '' }
+                $hostAddr = if (-not [string]::IsNullOrWhiteSpace($rHost)) { $rHost } else { $rIp }
+                $rPortNum = 9100
+                if ($pProps.PSObject.Properties['PortNumber']) {
+                    $pnParsed = 0
+                    if ([int]::TryParse([string]$pProps.PortNumber, [ref]$pnParsed) -and $pnParsed -ge 1 -and $pnParsed -le 65535) {
+                        $rPortNum = $pnParsed
+                    }
+                }
+                $portsByName[[string]$pk.PSChildName] = [PSCustomObject]@{
+                    Name               = [string]$pk.PSChildName
+                    PrinterHostAddress = $hostAddr
+                    PortNumber         = $rPortNum
+                }
+            }
+        }
+        catch {
+            # Ignore registry TCP/IP port fallback failure
+        }
+    }
+
+    $driversByName = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($dr in $allDrivers) {
+        if ($null -ne $dr -and -not [string]::IsNullOrWhiteSpace([string]$dr.Name)) {
+            $driversByName[[string]$dr.Name] = $dr
+        }
+    }
+
+    if ($driversByName.Count -eq 0) {
+        try {
+            foreach ($drvVer in @('Version-3', 'Version-4')) {
+                $drvRegBase = "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Environments\Windows x64\Drivers\$drvVer"
+                foreach ($dk in @(Get-ChildItem $drvRegBase -ErrorAction SilentlyContinue)) {
+                    if ($null -eq $dk -or [string]::IsNullOrWhiteSpace([string]$dk.PSChildName)) { continue }
+                    if ($driversByName.ContainsKey([string]$dk.PSChildName)) { continue }
+                    $dProps = Get-ItemProperty -LiteralPath $dk.PSPath -ErrorAction SilentlyContinue
+                    if ($null -eq $dProps) { continue }
+                    $dInf = if ($dProps.PSObject.Properties['InfPath']) { [string]$dProps.InfPath } else { '' }
+                    $dMfg = if ($dProps.PSObject.Properties['Manufacturer']) { [string]$dProps.Manufacturer } else { '' }
+                    $dCore = if ($dProps.PSObject.Properties['Core Driver Dependencies']) { $dProps.'Core Driver Dependencies' } else { $null }
+                    $driversByName[[string]$dk.PSChildName] = [PSCustomObject]@{
+                        Name                   = [string]$dk.PSChildName
+                        InfPath                = $dInf
+                        Manufacturer           = $dMfg
+                        CoreDriverDependencies = $dCore
+                    }
+                }
+            }
+        }
+        catch {
+            # Ignore registry driver fallback failure
+        }
+    }
+
+    foreach ($pr in $allPrinters) {
+        if ($null -eq $pr) { continue }
+        $pName = [string]$pr.Name
+        if ($pName -match '^S-1-5-') { continue }
+        $pPortName = [string]$pr.PortName
+        $pDriverName = [string]$pr.DriverName
+        $pType = if ($pr.PSObject.Properties['Type']) { [string]$pr.Type } else { '' }
+
+        $isVirtual = ($pPortName -match '^(PORTPROMPT:|FILE:|SHRFAX:|NUL:|AD_Port)' -or
+            $pPortName -like '*OneNote*' -or
+            $pName -match '^(Microsoft Print to PDF|Microsoft XPS Document Writer|Fax|OneNote|Send To OneNote|AnyDesk|Adobe PDF|Foxit.*PDF|CutePDF|Bullzip)' -or
+            $pDriverName -match '(Microsoft Print To PDF|Microsoft XPS Document Writer|Microsoft Shared Fax|OneNote|AnyDesk)')
+
+        $ipAddress = ''
+        $portNumber = 9100
+        $portKindNote = ''
+        $portReady = $false
+
+        if ($pType -eq 'Connection' -or $pName.StartsWith('\\')) {
+            $portKindNote = 'Shared UNC Printer (enter direct IP if network printer)'
+        }
+        elseif ($pPortName -match '^(USB|LPT|COM)') {
+            $portKindNote = "Local port ($pPortName) - needs network IP"
+        }
+        elseif ($portsByName.ContainsKey($pPortName)) {
+            $ptObj = $portsByName[$pPortName]
+            $hostRaw = if ($ptObj.PSObject.Properties['PrinterHostAddress']) { ([string]$ptObj.PrinterHostAddress).Trim() } else { '' }
+            if ($ptObj.PSObject.Properties['PortNumber']) {
+                $pnParsed = 0
+                if ([int]::TryParse([string]$ptObj.PortNumber, [ref]$pnParsed) -and $pnParsed -ge 1 -and $pnParsed -le 65535) {
+                    $portNumber = $pnParsed
+                }
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($hostRaw)) {
+                if (Test-ValidIPv4 -IpAddress $hostRaw) {
+                    $ipAddress = $hostRaw
+                    $portReady = $true
+                }
+                else {
+                    try {
+                        $dnsAddrs = @([System.Net.Dns]::GetHostAddresses($hostRaw) | Where-Object {
+                            $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork
+                        })
+                        if ($dnsAddrs.Count -gt 0) {
+                            $candidateIp = $dnsAddrs[0].IPAddressToString
+                            if (Test-ValidIPv4 -IpAddress $candidateIp) {
+                                $ipAddress = $candidateIp
+                                $portReady = $true
+                                $portKindNote = "Resolved hostname '$hostRaw' -> $ipAddress"
+                            }
+                        }
+                    }
+                    catch {
+                        $portKindNote = "Hostname '$hostRaw' did not resolve to IPv4"
+                    }
+                }
+            }
+
+            if (-not $portReady -and $pPortName -match '^WSD') {
+                $portKindNote = 'WSD Port (IP unknown - edit IP after import)'
+            }
+            elseif (-not $portReady -and [string]::IsNullOrWhiteSpace($portKindNote)) {
+                $portKindNote = "Port: $pPortName"
+            }
+        }
+        elseif ($pPortName -match '^WSD') {
+            $portKindNote = 'WSD Port (IP unknown - edit IP after import)'
+        }
+        else {
+            $portKindNote = "Port: $pPortName"
+        }
+
+        $infFullPath = ''
+        $driverRootPath = ''
+        $isBuiltIn = $false
+        $driverReady = $false
+        $driverNote = ''
+
+        if ($driversByName.ContainsKey($pDriverName)) {
+            $drvObj = $driversByName[$pDriverName]
+            $rawInf = if ($drvObj.PSObject.Properties['InfPath']) { ([string]$drvObj.InfPath).Trim() } else { '' }
+            $drvMfg = if ($drvObj.PSObject.Properties['Manufacturer']) { ([string]$drvObj.Manufacturer).Trim() } else { '' }
+            $hasCoreDeps = ($drvObj.PSObject.Properties['CoreDriverDependencies'] -and
+                $null -ne $drvObj.CoreDriverDependencies -and
+                @($drvObj.CoreDriverDependencies).Count -gt 0)
+
+            $infLeaf = if (-not [string]::IsNullOrWhiteSpace($rawInf)) { [System.IO.Path]::GetFileName($rawInf) } else { '' }
+            $looksInbox = ($infLeaf -match '^(ntprint|prnms[0-9]{3})\.inf$' -or
+                $rawInf -match '(?i)\\Windows\\INF\\ntprint\.inf$' -or
+                ($drvMfg -eq 'Microsoft' -and $pDriverName -match '(Class Driver|Generic / Text Only)'))
+
+            if ($looksInbox) {
+                $isBuiltIn = $true
+                $infFullPath = 'BUILTIN'
+                $driverRootPath = ''
+                $driverReady = $true
+                $driverNote = 'Built-in Windows Driver'
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($rawInf) -and (Test-Path -LiteralPath $rawInf -PathType Leaf)) {
+                $fullInf = [System.IO.Path]::GetFullPath($rawInf)
+                $candRoot = Split-Path -Parent $fullInf
+                $walk = $candRoot
+                for ($d = 0; $d -lt 4; $d++) {
+                    $parent = Split-Path -Parent $walk
+                    if ([string]::IsNullOrWhiteSpace($parent)) { break }
+                    if ((Split-Path -Leaf $parent).Equals('FileRepository', [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $candRoot = $walk
+                        break
+                    }
+                    $walk = $parent
+                }
+                $infFullPath = $fullInf
+                $driverRootPath = $candRoot
+                $driverReady = $true
+                $driverNote = "DriverStore INF: $infLeaf"
+                if ($hasCoreDeps) {
+                    $driverNote += ' (v4 driver - verify offline install)'
+                }
+            }
+            elseif ([string]::IsNullOrWhiteSpace($rawInf)) {
+                $driverNote = 'Missing INF path (legacy .exe driver - browse .INF manually)'
+            }
+            else {
+                $driverNote = "Driver INF not found on disk: $infLeaf"
+            }
+        }
+        else {
+            $driverNote = 'Driver metadata not found'
+        }
+
+        $statusLabel = if ($isVirtual) {
+            'Virtual Printer'
+        }
+        elseif ($driverReady -and $portReady) {
+            if ([string]::IsNullOrWhiteSpace($portKindNote)) { $driverNote } else { "$driverNote; $portKindNote" }
+        }
+        elseif ($driverReady) {
+            "$driverNote; $portKindNote"
+        }
+        else {
+            $driverNote
+        }
+
+        $defaultSel = (-not $isVirtual -and $driverReady -and $portReady)
+
+        $paperSize = Get-PrinterDefaultPaperSize -PrinterName $pName
+
+        $results.Add([PSCustomObject]@{
+            PrinterName     = $pName
+            ModelLabel      = $pDriverName
+            IpAddress       = $ipAddress
+            PortNumber      = $portNumber
+            PortName        = $pPortName
+            PaperSize       = $paperSize
+            DriverName      = $pDriverName
+            InfFullPath     = $infFullPath
+            DriverRootPath  = $driverRootPath
+            IsBuiltIn       = $isBuiltIn
+            IsVirtual       = $isVirtual
+            CanImport       = (-not $isVirtual -and ($driverReady -or $portReady))
+            DefaultSelected = $defaultSel
+            StatusLabel     = $statusLabel
+        })
+    }
+
+    return $results.ToArray()
+}
+
+function Export-LocalPrinterDrivers {
+    param(
+        [AllowEmptyCollection()]
+        [array]$SelectedPrinters = @(),
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationFolder,
+        [string]$ItUnitTitle = 'Centre for IT Services (CITS) - University of Sri Jayewardenepura',
+        [string]$DepartmentName = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($DestinationFolder)) {
+        throw 'Destination export folder path cannot be empty.'
+    }
+
+    $destFull = [System.IO.Path]::GetFullPath($DestinationFolder.Trim()).TrimEnd('\', '/')
+    $driversBaseDir = Join-Path $destFull 'Drivers'
+    [void][System.IO.Directory]::CreateDirectory($destFull)
+    [void][System.IO.Directory]::CreateDirectory($driversBaseDir)
+
+    $rootToSubfolderMap = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $usedSubfolderNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $usedDisplayNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $jsonPrinters = New-Object System.Collections.Generic.List[object]
+    $builderEntries = New-Object System.Collections.Generic.List[object]
+    $warnings = New-Object System.Collections.Generic.List[string]
+    $needsReview = New-Object System.Collections.Generic.List[string]
+    $needsReviewSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $summaryLines = New-Object System.Collections.Generic.List[string]
+    $builtInCount = 0
+
+    foreach ($lp in @($SelectedPrinters)) {
+        if ($null -eq $lp) { continue }
+
+        $baseDispName = Format-PrinterDisplayName -LocationName ([string]$lp.PrinterName)
+        if ([string]::IsNullOrWhiteSpace($baseDispName)) { continue }
+
+        $dispName = $baseDispName
+        $nameSuffix = 2
+        while (-not $usedDisplayNames.Add($dispName)) {
+            $dispName = Format-PrinterDisplayName -LocationName ("$($lp.PrinterName) $nameSuffix")
+            $nameSuffix++
+        }
+
+        $modelLabel = [string]$lp.ModelLabel
+        $ipAddr = ([string]$lp.IpAddress).Trim()
+        $driverName = [string]$lp.DriverName
+        $isBuiltIn = [bool]$lp.IsBuiltIn
+
+        $portNum = 9100
+        $pnParsed = 0
+        if ([int]::TryParse([string]$lp.PortNumber, [ref]$pnParsed) -and $pnParsed -ge 1 -and $pnParsed -le 65535) {
+            $portNum = $pnParsed
+        }
+
+        $srcInf = [string]$lp.InfFullPath
+        $srcRoot = [string]$lp.DriverRootPath
+        $infRelPath = ''
+        $exportedInfFull = ''
+        $exportedDrvRoot = ''
+        $exportNote = ''
+
+        if ($isBuiltIn) {
+            $builtInCount++
+            $infRelPath = 'BUILTIN'
+            $exportedInfFull = 'BUILTIN'
+            $exportedDrvRoot = ''
+            $exportNote = 'Built-in Windows Driver'
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($srcInf) -and
+                -not [string]::IsNullOrWhiteSpace($srcRoot) -and
+                (Test-Path -LiteralPath $srcInf -PathType Leaf) -and
+                (Test-Path -LiteralPath $srcRoot -PathType Container) -and
+                (Test-PathInsideDirectory -ChildPath $srcInf -ParentDirectory $srcRoot)) {
+            try {
+                $normRoot = Normalize-DirectoryPath -Path $srcRoot
+                if (-not $rootToSubfolderMap.ContainsKey($normRoot)) {
+                    $baseName = Get-ShortDriverFolderName -Name (Split-Path -Leaf $srcRoot) -Fallback 'Driver'
+                    $candidateName = $baseName
+                    $suffix = 2
+                    while (-not $usedSubfolderNames.Add($candidateName)) {
+                        $suffixStr = "_$suffix"
+                        $maxPrefix = [Math]::Max(1, (32 - $suffixStr.Length))
+                        $trimmedBase = if ($baseName.Length -gt $maxPrefix) { $baseName.Substring(0, $maxPrefix).Trim('_', '.') } else { $baseName }
+                        $candidateName = "$trimmedBase$suffixStr"
+                        $suffix++
+                    }
+                    $destDriverDir = Join-Path $driversBaseDir $candidateName
+                    Copy-DirectoryRecursive -SourceDir $srcRoot -DestinationDir $destDriverDir
+                    $rootToSubfolderMap[$normRoot] = $candidateName
+                }
+
+                $assignedSubfolder = $rootToSubfolderMap[$normRoot]
+                $relWithinRoot = Get-RelativePathFromBase -BaseDirectory $srcRoot -TargetPath $srcInf
+                $infRelPath = "Drivers\$assignedSubfolder\$relWithinRoot"
+                $exportedInfFull = Join-Path $destFull $infRelPath
+                $exportedDrvRoot = Join-Path $driversBaseDir $assignedSubfolder
+
+                if (-not (Test-Path -LiteralPath $exportedInfFull -PathType Leaf)) {
+                    throw "Expected INF file missing after copy: $exportedInfFull"
+                }
+                $exportNote = "Exported -> $infRelPath"
+            }
+            catch {
+                $infRelPath = ''
+                $exportedInfFull = ''
+                $exportedDrvRoot = ''
+                $exportNote = 'Export failed'
+                $warnings.Add("$dispName : Failed copying driver ($($_.Exception.Message))")
+                if ($needsReviewSet.Add($dispName)) {
+                    $needsReview.Add($dispName)
+                }
+            }
+        }
+        else {
+            $infRelPath = ''
+            $exportedInfFull = ''
+            $exportedDrvRoot = ''
+            $exportNote = 'No DriverStore INF (browse manually)'
+            $warnings.Add("$dispName : No DriverStore .INF found (legacy .exe driver)")
+            if ($needsReviewSet.Add($dispName)) {
+                $needsReview.Add($dispName)
+            }
+        }
+
+        if (-not (Test-ValidIPv4 -IpAddress $ipAddr)) {
+            $warnings.Add("$dispName : Missing/non-IPv4 address ('$ipAddr')")
+            if ($needsReviewSet.Add($dispName)) {
+                $needsReview.Add($dispName)
+            }
+        }
+
+        $jsonPrinters.Add([PSCustomObject]@{
+            displayName     = $dispName
+            modelLabel      = $modelLabel
+            ipAddress       = $ipAddr
+            portNumber      = $portNum
+            driverName      = $driverName
+            infRelativePath = $infRelPath
+            isBuiltIn       = $isBuiltIn
+        })
+
+        $builderEntries.Add([PSCustomObject]@{
+            displayName    = $dispName
+            modelLabel     = $modelLabel
+            ipAddress      = $ipAddr
+            portNumber     = $portNum
+            driverName     = $driverName
+            infFullPath    = $exportedInfFull
+            driverRootPath = $exportedDrvRoot
+            isBuiltIn      = $isBuiltIn
+        })
+
+        $ipSummary = if ([string]::IsNullOrWhiteSpace($ipAddr)) { '(none)' } else { "${ipAddr}:${portNum}" }
+        $summaryLines.Add("- $dispName | IP: $ipSummary | Driver: $driverName | $exportNote")
+    }
+
+    $jsonOutput = ConvertTo-DepartmentPrintersJson -ItUnitTitle $ItUnitTitle -Department $DepartmentName -Printers $jsonPrinters.ToArray()
+    $jsonDest = Join-Path $destFull 'printers.json'
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($jsonDest, ($jsonOutput -replace "`r?`n", "`r`n"), $utf8NoBom)
+
+    $summaryBody = New-Object System.Collections.Generic.List[string]
+    $summaryBody.Add('CITS Printer Driver Export Summary')
+    $summaryBody.Add('==================================')
+    $summaryBody.Add("Source PC: $env:COMPUTERNAME")
+    $summaryBody.Add("Exported At: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))")
+    $summaryBody.Add("Export Folder: $destFull")
+    $summaryBody.Add("Total Printers: $($builderEntries.Count)")
+    $summaryBody.Add("Unique Driver Folders Copied: $($rootToSubfolderMap.Count)")
+    $summaryBody.Add("Built-in Windows Drivers: $builtInCount")
+    $summaryBody.Add('')
+    $summaryBody.Add('Printers:')
+    foreach ($sl in $summaryLines) {
+        $summaryBody.Add($sl)
+    }
+    if ($warnings.Count -gt 0) {
+        $summaryBody.Add('')
+        $summaryBody.Add('Warnings / Needs Review:')
+        foreach ($w in $warnings) {
+            $summaryBody.Add("* $w")
+        }
+    }
+
+    $summaryDest = Join-Path $destFull 'Export_Summary.txt'
+    [System.IO.File]::WriteAllText($summaryDest, ($summaryBody -join "`r`n") + "`r`n", $utf8NoBom)
+
+    return [PSCustomObject]@{
+        DestinationFolder   = $destFull
+        PrintersJsonPath    = $jsonDest
+        SummaryPath         = $summaryDest
+        ExportedEntries     = @($builderEntries.ToArray())
+        UniqueDriverFolders = $rootToSubfolderMap.Count
+        BuiltInCount        = $builtInCount
+        Warnings            = @($warnings.ToArray())
+        NeedsReview         = @($needsReview.ToArray())
+    }
 }
 
 function Get-SanitizedDepartmentFolderName {
@@ -592,10 +1148,16 @@ function Clear-HiddenReadOnlyAttribute {
         [string]$TargetPath
     )
 
-    if (Test-Path -LiteralPath $TargetPath) {
-        $item = Get-Item -LiteralPath $TargetPath -Force
-        $attrs = $item.Attributes -band (-bnot ([System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::ReadOnly))
-        $item.Attributes = $attrs
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        return
+    }
+    if ([System.IO.File]::Exists($TargetPath) -or [System.IO.Directory]::Exists($TargetPath)) {
+        $attrs = [System.IO.File]::GetAttributes($TargetPath)
+        $cleaned = $attrs -band (-bnot ([System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::ReadOnly))
+        if ($cleaned -eq [System.IO.FileAttributes]0) {
+            $cleaned = [System.IO.FileAttributes]::Normal
+        }
+        [System.IO.File]::SetAttributes($TargetPath, $cleaned)
     }
 }
 
@@ -919,12 +1481,13 @@ if ($SkipGui) {
 $Script:ConfiguredPrinters = New-Object System.Collections.Generic.List[PSCustomObject]
 $Script:LogoPreviewBitmap = $null
 $Script:EditingIndex = -1
+$Script:EditingPortNumber = 9100
 $Script:SuppressDeptSuggest = $false
 $Script:IsFormattingLocation = $false
 $Script:UsjDepartmentList = @(Get-UsjDepartmentSuggestions)
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CITS Admin Tool - Department Printer CD Builder'
+$form.Text = 'CITS Admin Tool - Department Printer DVD Builder'
 $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $form.BackColor = [System.Drawing.Color]::FromArgb(247, 248, 250)
@@ -936,7 +1499,7 @@ $toolTip = New-Object System.Windows.Forms.ToolTip
 
 # --- Section 1: Department & Package Metadata ---
 $grpHeader = New-Object System.Windows.Forms.GroupBox
-$grpHeader.Text = '1. Department & CD Package Settings'
+$grpHeader.Text = '1. Department && DVD Package Settings'
 $grpHeader.Location = New-Object System.Drawing.Point(14, 12)
 $grpHeader.Size = New-Object System.Drawing.Size(932, 138)
 $grpHeader.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
@@ -944,17 +1507,34 @@ $grpHeader.BackColor = [System.Drawing.Color]::White
 $form.Controls.Add($grpHeader)
 
 $btnLoadJson = New-Object System.Windows.Forms.Button
-$btnLoadJson.Text = 'Load Existing printers.json...'
+$btnLoadJson.Text = 'Load printers.json...'
 $btnLoadJson.Location = New-Object System.Drawing.Point(16, 24)
-$btnLoadJson.Size = New-Object System.Drawing.Size(210, 30)
+$btnLoadJson.Size = New-Object System.Drawing.Size(162, 30)
 $btnLoadJson.FlatStyle = [System.Windows.Forms.FlatStyle]::System
 $grpHeader.Controls.Add($btnLoadJson)
 
+$btnImportLocal = New-Object System.Windows.Forms.Button
+$btnImportLocal.Text = 'Import from This PC...'
+$btnImportLocal.Location = New-Object System.Drawing.Point(186, 24)
+$btnImportLocal.Size = New-Object System.Drawing.Size(166, 30)
+$btnImportLocal.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+$grpHeader.Controls.Add($btnImportLocal)
+$toolTip.SetToolTip($btnImportLocal, 'Import printers, IP addresses, and drivers already installed on this PC')
+
+$btnExportLocal = New-Object System.Windows.Forms.Button
+$btnExportLocal.Text = "Export This PC's Drivers..."
+$btnExportLocal.Location = New-Object System.Drawing.Point(360, 24)
+$btnExportLocal.Size = New-Object System.Drawing.Size(188, 30)
+$btnExportLocal.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+$grpHeader.Controls.Add($btnExportLocal)
+$toolTip.SetToolTip($btnExportLocal, 'Export installed printer drivers (.INF folders) and printers.json from this PC')
+
 $lblLoadedHint = New-Object System.Windows.Forms.Label
-$lblLoadedHint.Text = 'Open an existing printers.json (from _System\ or standalone) to edit and regenerate.'
-$lblLoadedHint.Location = New-Object System.Drawing.Point(236, 30)
-$lblLoadedHint.Size = New-Object System.Drawing.Size(680, 20)
+$lblLoadedHint.Text = "Load a saved config, import local printers, or export this PC's drivers."
+$lblLoadedHint.Location = New-Object System.Drawing.Point(558, 30)
+$lblLoadedHint.Size = New-Object System.Drawing.Size(358, 20)
 $lblLoadedHint.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 112)
+$lblLoadedHint.AutoEllipsis = $true
 $lblLoadedHint.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $grpHeader.Controls.Add($lblLoadedHint)
 
@@ -1022,7 +1602,7 @@ $grpHeader.Controls.Add($picLogoPreview)
 
 # --- Section 2: Add / Edit Printer ---
 $grpPrinter = New-Object System.Windows.Forms.GroupBox
-$grpPrinter.Text = '2. Add / Edit Printer & Parse 64-bit Driver .INF'
+$grpPrinter.Text = '2. Add / Edit Printer && Parse 64-bit Driver .INF'
 $grpPrinter.Location = New-Object System.Drawing.Point(14, 158)
 $grpPrinter.Size = New-Object System.Drawing.Size(932, 200)
 $grpPrinter.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
@@ -1299,15 +1879,15 @@ $lblCapacity.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Wind
 $pnlFooter.Controls.Add($lblCapacity)
 
 $chkGenerateIso = New-Object System.Windows.Forms.CheckBox
-$chkGenerateIso.Text = 'Also generate ready-to-burn .ISO image (recommended so hidden _System & autorun.inf are preserved)'
+$chkGenerateIso.Text = 'Also generate ready-to-burn .ISO image (recommended so hidden _System && autorun.inf are preserved)'
 $chkGenerateIso.Location = New-Object System.Drawing.Point(16, 42)
 $chkGenerateIso.Size = New-Object System.Drawing.Size(680, 24)
-$chkGenerateIso.Checked = $true
+$chkGenerateIso.Checked = $false
 $chkGenerateIso.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $pnlFooter.Controls.Add($chkGenerateIso)
 
 $btnGenerate = New-Object System.Windows.Forms.Button
-$btnGenerate.Text = 'Generate CD Folder'
+$btnGenerate.Text = 'Generate DVD Folder'
 $btnGenerate.Location = New-Object System.Drawing.Point(710, 20)
 $btnGenerate.Size = New-Object System.Drawing.Size(206, 40)
 $btnGenerate.BackColor = [System.Drawing.Color]::FromArgb(25, 135, 84)
@@ -1347,19 +1927,21 @@ function Update-CapacityMonitor {
 
     foreach ($tplFile in @('Double_Click_To_Install_Printers.cmd', 'autorun.inf', '_System\Install-Printers.ps1', '_System\printer_icon.png')) {
         $fp = Join-Path $Script:TemplateRoot $tplFile
-        if (Test-Path -LiteralPath $fp -PathType Leaf) {
-            $totalBytes += (Get-Item -LiteralPath $fp -Force).Length
+        if ([System.IO.File]::Exists($fp)) {
+            $totalBytes += (New-Object System.IO.FileInfo($fp)).Length
         }
     }
 
     $chosenLogo = $txtLogoPath.Text.Trim()
-    if (-not [string]::IsNullOrWhiteSpace($chosenLogo) -and (Test-Path -LiteralPath $chosenLogo -PathType Leaf)) {
-        $totalBytes += (Get-Item -LiteralPath $chosenLogo -Force).Length
+    if (-not [string]::IsNullOrWhiteSpace($chosenLogo) -and [System.IO.File]::Exists($chosenLogo)) {
+        $totalBytes += (New-Object System.IO.FileInfo($chosenLogo)).Length
     }
 
     $seenRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($p in $Script:ConfiguredPrinters) {
-        if (-not [string]::IsNullOrWhiteSpace($p.driverRootPath)) {
+        $isBuiltInItem = ($p.PSObject.Properties['isBuiltIn'] -and [bool]$p.isBuiltIn) -or
+            ($p.PSObject.Properties['infFullPath'] -and ([string]$p.infFullPath).Trim().Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase))
+        if (-not $isBuiltInItem -and -not [string]::IsNullOrWhiteSpace($p.driverRootPath)) {
             $normRoot = Normalize-DirectoryPath -Path $p.driverRootPath
             if ($seenRoots.Add($normRoot)) {
                 $totalBytes += (Get-DirectorySizeBytes -DirectoryPath $p.driverRootPath)
@@ -1369,16 +1951,16 @@ function Update-CapacityMonitor {
 
     $mb = [Math]::Round(($totalBytes / 1MB), 2)
     $uniqueCount = $seenRoots.Count
-    if ($mb -gt 650) {
-        $lblCapacity.Text = "WARNING: Estimated CD size is $mb MB ($uniqueCount unique driver folder(s)) - exceeds 650 MB safe threshold for 700 MB CD-R!"
+    if ($mb -gt 4300) {
+        $lblCapacity.Text = "WARNING: Estimated DVD size is $mb MB ($uniqueCount unique driver folder(s)) - exceeds 4,300 MB safe threshold for 4.7 GB DVD!"
         $lblCapacity.ForeColor = [System.Drawing.Color]::FromArgb(180, 30, 30)
     }
-    elseif ($mb -gt 550) {
-        $lblCapacity.Text = "Estimated CD Size: $mb MB / 700 MB CD-R ($uniqueCount unique driver folder(s)) - Approaching limit"
+    elseif ($mb -gt 3800) {
+        $lblCapacity.Text = "Estimated DVD Size: $mb MB / 4,480 MB (4.7 GB DVD) ($uniqueCount unique driver folder(s)) - Approaching limit"
         $lblCapacity.ForeColor = [System.Drawing.Color]::FromArgb(165, 100, 0)
     }
     else {
-        $lblCapacity.Text = "Estimated CD Size: $mb MB / 700 MB CD-R ($($Script:ConfiguredPrinters.Count) printer(s), $uniqueCount unique driver folder(s))"
+        $lblCapacity.Text = "Estimated DVD Size: $mb MB / 4,480 MB (4.7 GB DVD) ($($Script:ConfiguredPrinters.Count) printer(s), $uniqueCount unique driver folder(s))"
         $lblCapacity.ForeColor = [System.Drawing.Color]::FromArgb(25, 110, 65)
     }
 }
@@ -1392,7 +1974,10 @@ function Refresh-PrintersListView {
             [void]$item.SubItems.Add([string]$p.modelLabel)
             [void]$item.SubItems.Add([string]$p.ipAddress)
             [void]$item.SubItems.Add([string]$p.driverName)
-            [void]$item.SubItems.Add([string]$p.driverRootPath)
+            $isBuiltInItem = ($p.PSObject.Properties['isBuiltIn'] -and [bool]$p.isBuiltIn) -or
+                ($p.PSObject.Properties['infFullPath'] -and ([string]$p.infFullPath).Trim().Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase))
+            $folderDisplay = if ($isBuiltInItem) { '[Built-in Windows Driver]' } else { [string]$p.driverRootPath }
+            [void]$item.SubItems.Add($folderDisplay)
             $item.Tag = $p
             [void]$lvPrinters.Items.Add($item)
         }
@@ -1446,6 +2031,7 @@ function Populate-InfDriversCombo {
 
 function Reset-PrinterEditMode {
     $Script:EditingIndex = -1
+    $Script:EditingPortNumber = 9100
     $btnAddPrinter.Text = 'Add Printer'
     $btnCancelEdit.Visible = $false
     $lblEditBanner.Text = ''
@@ -1469,20 +2055,43 @@ function Begin-EditSelectedPrinter {
     $sel = $Script:ConfiguredPrinters[$idx]
 
     $Script:EditingIndex = $idx
+    $Script:EditingPortNumber = 9100
+    if ($sel.PSObject.Properties['portNumber']) {
+        $pnParsed = 0
+        if ([int]::TryParse([string]$sel.portNumber, [ref]$pnParsed) -and $pnParsed -ge 1 -and $pnParsed -le 65535) {
+            $Script:EditingPortNumber = $pnParsed
+        }
+    }
+
     $txtDispName.Text = [System.Text.RegularExpressions.Regex]::Replace([string]$sel.displayName, '(?i)\s+Printer$', '')
     $txtModel.Text = $sel.modelLabel
     $txtIp.Text = $sel.ipAddress
-    $txtInfPath.Text = $sel.infFullPath
-    $txtDriverRoot.Text = $sel.driverRootPath
 
-    if (Test-Path -LiteralPath $sel.infFullPath -PathType Leaf) {
-        Populate-InfDriversCombo -InfPath $sel.infFullPath -PreferredDriver $sel.driverName
+    $isBuiltInItem = ($sel.PSObject.Properties['isBuiltIn'] -and [bool]$sel.isBuiltIn) -or
+        ($sel.PSObject.Properties['infFullPath'] -and ([string]$sel.infFullPath).Trim().Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase))
+
+    if ($isBuiltInItem) {
+        $txtInfPath.Text = 'BUILTIN'
+        $txtDriverRoot.Text = '(Built-in Windows Driver)'
+        $cmbDriverName.Items.Clear()
+        [void]$cmbDriverName.Items.Add([string]$sel.driverName)
+        $cmbDriverName.Text = [string]$sel.driverName
+        $lblInfStatus.Text = 'Built-in Windows inbox driver (no .INF folder needed)'
+        $lblInfStatus.ForeColor = [System.Drawing.Color]::FromArgb(25, 110, 65)
     }
     else {
-        $cmbDriverName.Items.Clear()
-        $cmbDriverName.Text = $sel.driverName
-        $lblInfStatus.Text = 'INF not on disk; re-browse if needed'
-        $lblInfStatus.ForeColor = [System.Drawing.Color]::FromArgb(165, 100, 0)
+        $txtInfPath.Text = $sel.infFullPath
+        $txtDriverRoot.Text = $sel.driverRootPath
+
+        if (-not [string]::IsNullOrWhiteSpace($sel.infFullPath) -and (Test-Path -LiteralPath $sel.infFullPath -PathType Leaf)) {
+            Populate-InfDriversCombo -InfPath $sel.infFullPath -PreferredDriver $sel.driverName
+        }
+        else {
+            $cmbDriverName.Items.Clear()
+            $cmbDriverName.Text = $sel.driverName
+            $lblInfStatus.Text = 'INF not on disk; re-browse if needed'
+            $lblInfStatus.ForeColor = [System.Drawing.Color]::FromArgb(165, 100, 0)
+        }
     }
 
     $btnAddPrinter.Text = 'Update Printer'
@@ -1709,6 +2318,7 @@ $btnAddPrinter.Add_Click({
     $infPath = $txtInfPath.Text.Trim()
     $drvRoot = $txtDriverRoot.Text.Trim()
     $drvName = $cmbDriverName.Text.Trim()
+    $isBuiltIn = $infPath.Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase)
 
     if ([string]::IsNullOrWhiteSpace($dispName)) {
         [System.Windows.Forms.MessageBox]::Show('Please enter a Printer Location.', 'Validation Error', 'OK', 'Warning') | Out-Null
@@ -1726,17 +2336,19 @@ $btnAddPrinter.Add_Click({
         $txtIp.Focus()
         return
     }
-    if ([string]::IsNullOrWhiteSpace($infPath) -or -not (Test-Path -LiteralPath $infPath -PathType Leaf)) {
-        [System.Windows.Forms.MessageBox]::Show('Please browse and select an existing .INF driver file.', 'Missing .INF File', 'OK', 'Warning') | Out-Null
-        return
-    }
-    if ([string]::IsNullOrWhiteSpace($drvRoot) -or -not (Test-Path -LiteralPath $drvRoot -PathType Container)) {
-        [System.Windows.Forms.MessageBox]::Show('Please select a valid Driver Root Folder.', 'Missing Driver Root Folder', 'OK', 'Warning') | Out-Null
-        return
-    }
-    if (-not (Test-PathInsideDirectory -ChildPath $infPath -ParentDirectory $drvRoot)) {
-        [System.Windows.Forms.MessageBox]::Show('The selected .INF file must sit inside the selected Driver Root Folder.', 'Invalid Driver Root Folder', 'OK', 'Warning') | Out-Null
-        return
+    if (-not $isBuiltIn) {
+        if ([string]::IsNullOrWhiteSpace($infPath) -or -not (Test-Path -LiteralPath $infPath -PathType Leaf)) {
+            [System.Windows.Forms.MessageBox]::Show('Please browse and select an existing .INF driver file.', 'Missing .INF File', 'OK', 'Warning') | Out-Null
+            return
+        }
+        if ([string]::IsNullOrWhiteSpace($drvRoot) -or -not (Test-Path -LiteralPath $drvRoot -PathType Container)) {
+            [System.Windows.Forms.MessageBox]::Show('Please select a valid Driver Root Folder.', 'Missing Driver Root Folder', 'OK', 'Warning') | Out-Null
+            return
+        }
+        if (-not (Test-PathInsideDirectory -ChildPath $infPath -ParentDirectory $drvRoot)) {
+            [System.Windows.Forms.MessageBox]::Show('The selected .INF file must sit inside the selected Driver Root Folder.', 'Invalid Driver Root Folder', 'OK', 'Warning') | Out-Null
+            return
+        }
     }
     if ([string]::IsNullOrWhiteSpace($drvName)) {
         [System.Windows.Forms.MessageBox]::Show('Please choose or type the exact Driver Name from the .INF.', 'Missing Driver Name', 'OK', 'Warning') | Out-Null
@@ -1758,13 +2370,16 @@ $btnAddPrinter.Add_Click({
         }
     }
 
+    $portNum = if ($Script:EditingIndex -ge 0) { $Script:EditingPortNumber } else { 9100 }
     $entry = [PSCustomObject]@{
         displayName    = $dispName
         modelLabel     = $modelLabel
         ipAddress      = $ipAddr
+        portNumber     = $portNum
         driverName     = $drvName
-        infFullPath    = [System.IO.Path]::GetFullPath($infPath)
-        driverRootPath = [System.IO.Path]::GetFullPath($drvRoot)
+        infFullPath    = $(if ($isBuiltIn) { 'BUILTIN' } else { [System.IO.Path]::GetFullPath($infPath) })
+        driverRootPath = $(if ($isBuiltIn) { '' } else { [System.IO.Path]::GetFullPath($drvRoot) })
+        isBuiltIn      = $isBuiltIn
     }
 
     if ($Script:EditingIndex -ge 0 -and $Script:EditingIndex -lt $Script:ConfiguredPrinters.Count) {
@@ -1803,6 +2418,415 @@ $btnRemoveSelected.Add_Click({
     Refresh-PrintersListView
 })
 
+function Show-ImportLocalPrintersDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Import Printers Installed on This PC'
+    $dlg.Size = New-Object System.Drawing.Size(840, 470)
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.BackColor = [System.Drawing.Color]::White
+    $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+
+    $lblIntro = New-Object System.Windows.Forms.Label
+    $lblIntro.Location = New-Object System.Drawing.Point(16, 12)
+    $lblIntro.Size = New-Object System.Drawing.Size(792, 22)
+    $lblIntro.Text = 'Select the printers installed on this PC to add to your DVD package (DriverStore files and IP addresses will be captured).'
+    $lblIntro.ForeColor = [System.Drawing.Color]::FromArgb(75, 82, 92)
+    $dlg.Controls.Add($lblIntro)
+
+    $lvLocal = New-Object System.Windows.Forms.ListView
+    $lvLocal.Location = New-Object System.Drawing.Point(16, 40)
+    $lvLocal.Size = New-Object System.Drawing.Size(792, 326)
+    $lvLocal.View = [System.Windows.Forms.View]::Details
+    $lvLocal.CheckBoxes = $true
+    $lvLocal.FullRowSelect = $true
+    $lvLocal.GridLines = $true
+    [void]$lvLocal.Columns.Add('Printer Name', 180)
+    [void]$lvLocal.Columns.Add('IP / Port', 110)
+    [void]$lvLocal.Columns.Add('Paper', 65)
+    [void]$lvLocal.Columns.Add('Driver Name', 195)
+    [void]$lvLocal.Columns.Add('Driver Source / Status', 220)
+    $dlg.Controls.Add($lvLocal)
+
+    $chkShowVirtual = New-Object System.Windows.Forms.CheckBox
+    $chkShowVirtual.Location = New-Object System.Drawing.Point(16, 378)
+    $chkShowVirtual.Size = New-Object System.Drawing.Size(220, 24)
+    $chkShowVirtual.Text = 'Show virtual && PDF printers'
+    $chkShowVirtual.Checked = $false
+    $dlg.Controls.Add($chkShowVirtual)
+
+    $btnLocalRefresh = New-Object System.Windows.Forms.Button
+    $btnLocalRefresh.Location = New-Object System.Drawing.Point(246, 375)
+    $btnLocalRefresh.Size = New-Object System.Drawing.Size(100, 30)
+    $btnLocalRefresh.Text = 'Refresh'
+    $btnLocalRefresh.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnLocalRefresh)
+
+    $btnImportConfirm = New-Object System.Windows.Forms.Button
+    $btnImportConfirm.Location = New-Object System.Drawing.Point(552, 374)
+    $btnImportConfirm.Size = New-Object System.Drawing.Size(146, 32)
+    $btnImportConfirm.Text = 'Import Selected'
+    $btnImportConfirm.BackColor = [System.Drawing.Color]::FromArgb(13, 110, 253)
+    $btnImportConfirm.ForeColor = [System.Drawing.Color]::White
+    $btnImportConfirm.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnImportConfirm.FlatAppearance.BorderSize = 0
+    $btnImportConfirm.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($btnImportConfirm)
+
+    $btnLocalCancel = New-Object System.Windows.Forms.Button
+    $btnLocalCancel.Location = New-Object System.Drawing.Point(708, 374)
+    $btnLocalCancel.Size = New-Object System.Drawing.Size(100, 32)
+    $btnLocalCancel.Text = 'Cancel'
+    $btnLocalCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $btnLocalCancel.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnLocalCancel)
+    $dlg.CancelButton = $btnLocalCancel
+
+    $populateLocalList = {
+        $lvLocal.Items.Clear()
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+        try {
+            $localPrinters = @(Get-LocalInstalledPrintersInfo)
+            foreach ($lp in $localPrinters) {
+                if (-not $chkShowVirtual.Checked -and $lp.IsVirtual) {
+                    continue
+                }
+                $ipShow = if (-not [string]::IsNullOrWhiteSpace($lp.IpAddress)) { $lp.IpAddress } else { $lp.PortName }
+                $paperShow = if ($lp.PSObject.Properties['PaperSize'] -and -not [string]::IsNullOrWhiteSpace([string]$lp.PaperSize)) { [string]$lp.PaperSize } else { '-' }
+                $lvi = New-Object System.Windows.Forms.ListViewItem([string]$lp.PrinterName)
+                [void]$lvi.SubItems.Add($ipShow)
+                [void]$lvi.SubItems.Add($paperShow)
+                [void]$lvi.SubItems.Add([string]$lp.DriverName)
+                [void]$lvi.SubItems.Add([string]$lp.StatusLabel)
+                $lvi.Tag = $lp
+                $lvi.Checked = [bool]$lp.DefaultSelected
+                if (-not $lp.DefaultSelected) {
+                    $lvi.ForeColor = [System.Drawing.Color]::FromArgb(110, 118, 128)
+                }
+                [void]$lvLocal.Items.Add($lvi)
+            }
+        }
+        finally {
+            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+        }
+    }
+
+    $chkShowVirtual.Add_CheckedChanged({ & $populateLocalList })
+    $btnLocalRefresh.Add_Click({ & $populateLocalList })
+
+    $btnImportConfirm.Add_Click({
+        $checkedItems = @($lvLocal.CheckedItems)
+        if ($checkedItems.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show($dlg, 'Please check at least one printer to import.', 'No Printers Checked', 'OK', 'Information') | Out-Null
+            return
+        }
+
+        $importedCount = 0
+        $updatedCount = 0
+        $needsReview = New-Object System.Collections.Generic.List[string]
+
+        foreach ($ci in $checkedItems) {
+            $lp = $ci.Tag
+            if ($null -eq $lp) { continue }
+
+            $formattedName = Format-PrinterDisplayName -LocationName $lp.PrinterName
+            if ([string]::IsNullOrWhiteSpace($formattedName)) { continue }
+
+            $entry = [PSCustomObject]@{
+                displayName    = $formattedName
+                modelLabel     = [string]$lp.ModelLabel
+                ipAddress      = [string]$lp.IpAddress
+                portNumber     = [int]$lp.PortNumber
+                driverName     = [string]$lp.DriverName
+                infFullPath    = [string]$lp.InfFullPath
+                driverRootPath = [string]$lp.DriverRootPath
+                isBuiltIn      = [bool]$lp.IsBuiltIn
+            }
+
+            if (-not (Test-ValidIPv4 -IpAddress $entry.ipAddress) -or ([string]::IsNullOrWhiteSpace($entry.infFullPath))) {
+                $needsReview.Add($formattedName)
+            }
+
+            $existingIdx = -1
+            for ($i = 0; $i -lt $Script:ConfiguredPrinters.Count; $i++) {
+                if ($Script:ConfiguredPrinters[$i].displayName.Equals($formattedName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $existingIdx = $i
+                    break
+                }
+            }
+
+            if ($existingIdx -ge 0) {
+                $Script:ConfiguredPrinters[$existingIdx] = $entry
+                $updatedCount++
+            }
+            else {
+                $Script:ConfiguredPrinters.Add($entry)
+                $importedCount++
+            }
+        }
+
+        Refresh-PrintersListView
+        $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $dlg.Close()
+
+        if ($needsReview.Count -gt 0) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Imported $importedCount new and updated $updatedCount existing printer(s).`r`n`r`nThe following printer(s) need an IP address or .INF file reviewed using 'Edit Selected' before building the DVD:`r`n- " + ($needsReview -join "`r`n- "),
+                'Import Completed - Review Needed',
+                'OK',
+                'Warning'
+            ) | Out-Null
+        }
+    })
+
+    & $populateLocalList
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+$btnImportLocal.Add_Click({
+    Show-ImportLocalPrintersDialog
+})
+
+function Show-ExportLocalDriversDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Export This PC's Printer Drivers"
+    $dlg.Size = New-Object System.Drawing.Size(840, 515)
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.BackColor = [System.Drawing.Color]::White
+    $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+
+    $lblIntro = New-Object System.Windows.Forms.Label
+    $lblIntro.Location = New-Object System.Drawing.Point(16, 12)
+    $lblIntro.Size = New-Object System.Drawing.Size(792, 22)
+    $lblIntro.Text = 'Select installed printers on this PC to export their DriverStore .INF packages and printers.json to a folder.'
+    $lblIntro.ForeColor = [System.Drawing.Color]::FromArgb(75, 82, 92)
+    $dlg.Controls.Add($lblIntro)
+
+    $lvExport = New-Object System.Windows.Forms.ListView
+    $lvExport.Location = New-Object System.Drawing.Point(16, 40)
+    $lvExport.Size = New-Object System.Drawing.Size(792, 292)
+    $lvExport.View = [System.Windows.Forms.View]::Details
+    $lvExport.CheckBoxes = $true
+    $lvExport.FullRowSelect = $true
+    $lvExport.GridLines = $true
+    [void]$lvExport.Columns.Add('Printer Name', 180)
+    [void]$lvExport.Columns.Add('IP / Port', 110)
+    [void]$lvExport.Columns.Add('Paper', 65)
+    [void]$lvExport.Columns.Add('Driver Name', 195)
+    [void]$lvExport.Columns.Add('Driver Source / Status', 220)
+    $dlg.Controls.Add($lvExport)
+
+    $lblExportDir = New-Object System.Windows.Forms.Label
+    $lblExportDir.Location = New-Object System.Drawing.Point(16, 348)
+    $lblExportDir.Size = New-Object System.Drawing.Size(92, 22)
+    $lblExportDir.Text = 'Export Folder:'
+    $dlg.Controls.Add($lblExportDir)
+
+    $defaultExportName = 'Exported_Printers_' + (Get-SanitizedFolderName -Name $env:COMPUTERNAME -Fallback 'PC')
+    $txtExportDir = New-Object System.Windows.Forms.TextBox
+    $txtExportDir.Location = New-Object System.Drawing.Point(112, 345)
+    $txtExportDir.Size = New-Object System.Drawing.Size(592, 24)
+    $txtExportDir.Text = (Join-Path $Script:AdminRoot $defaultExportName)
+    $dlg.Controls.Add($txtExportDir)
+
+    $btnBrowseExportDir = New-Object System.Windows.Forms.Button
+    $btnBrowseExportDir.Location = New-Object System.Drawing.Point(712, 344)
+    $btnBrowseExportDir.Size = New-Object System.Drawing.Size(96, 26)
+    $btnBrowseExportDir.Text = 'Browse...'
+    $btnBrowseExportDir.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnBrowseExportDir)
+
+    $chkExportVirtual = New-Object System.Windows.Forms.CheckBox
+    $chkExportVirtual.Location = New-Object System.Drawing.Point(16, 382)
+    $chkExportVirtual.Size = New-Object System.Drawing.Size(210, 24)
+    $chkExportVirtual.Text = 'Show virtual && PDF printers'
+    $chkExportVirtual.Checked = $false
+    $dlg.Controls.Add($chkExportVirtual)
+
+    $chkLoadIntoBuilder = New-Object System.Windows.Forms.CheckBox
+    $chkLoadIntoBuilder.Location = New-Object System.Drawing.Point(236, 382)
+    $chkLoadIntoBuilder.Size = New-Object System.Drawing.Size(480, 24)
+    $chkLoadIntoBuilder.Text = 'Load exported printers into Builder (ready to Generate DVD Folder)'
+    $chkLoadIntoBuilder.Checked = $true
+    $dlg.Controls.Add($chkLoadIntoBuilder)
+
+    $btnExportRefresh = New-Object System.Windows.Forms.Button
+    $btnExportRefresh.Location = New-Object System.Drawing.Point(16, 422)
+    $btnExportRefresh.Size = New-Object System.Drawing.Size(100, 32)
+    $btnExportRefresh.Text = 'Refresh'
+    $btnExportRefresh.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnExportRefresh)
+
+    $btnExportConfirm = New-Object System.Windows.Forms.Button
+    $btnExportConfirm.Location = New-Object System.Drawing.Point(548, 422)
+    $btnExportConfirm.Size = New-Object System.Drawing.Size(150, 32)
+    $btnExportConfirm.Text = 'Export Drivers'
+    $btnExportConfirm.BackColor = [System.Drawing.Color]::FromArgb(25, 135, 84)
+    $btnExportConfirm.ForeColor = [System.Drawing.Color]::White
+    $btnExportConfirm.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnExportConfirm.FlatAppearance.BorderSize = 0
+    $btnExportConfirm.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($btnExportConfirm)
+
+    $btnExportCancel = New-Object System.Windows.Forms.Button
+    $btnExportCancel.Location = New-Object System.Drawing.Point(708, 422)
+    $btnExportCancel.Size = New-Object System.Drawing.Size(100, 32)
+    $btnExportCancel.Text = 'Cancel'
+    $btnExportCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $btnExportCancel.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnExportCancel)
+    $dlg.CancelButton = $btnExportCancel
+
+    $populateExportList = {
+        $lvExport.Items.Clear()
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+        try {
+            $localPrinters = @(Get-LocalInstalledPrintersInfo)
+            foreach ($lp in $localPrinters) {
+                if (-not $chkExportVirtual.Checked -and $lp.IsVirtual) {
+                    continue
+                }
+                $ipShow = if (-not [string]::IsNullOrWhiteSpace($lp.IpAddress)) { $lp.IpAddress } else { $lp.PortName }
+                $paperShow = if ($lp.PSObject.Properties['PaperSize'] -and -not [string]::IsNullOrWhiteSpace([string]$lp.PaperSize)) { [string]$lp.PaperSize } else { '-' }
+                $lvi = New-Object System.Windows.Forms.ListViewItem([string]$lp.PrinterName)
+                [void]$lvi.SubItems.Add($ipShow)
+                [void]$lvi.SubItems.Add($paperShow)
+                [void]$lvi.SubItems.Add([string]$lp.DriverName)
+                [void]$lvi.SubItems.Add([string]$lp.StatusLabel)
+                $lvi.Tag = $lp
+                $lvi.Checked = [bool]$lp.DefaultSelected
+                if (-not $lp.DefaultSelected) {
+                    $lvi.ForeColor = [System.Drawing.Color]::FromArgb(110, 118, 128)
+                }
+                [void]$lvExport.Items.Add($lvi)
+            }
+        }
+        finally {
+            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+        }
+    }
+
+    $btnBrowseExportDir.Add_Click({
+        $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+        $fbd.Description = 'Select destination folder for exported printer drivers and printers.json'
+        if (-not [string]::IsNullOrWhiteSpace($txtExportDir.Text) -and (Test-Path -LiteralPath $txtExportDir.Text)) {
+            $fbd.SelectedPath = $txtExportDir.Text
+        }
+        else {
+            $fbd.SelectedPath = $Script:AdminRoot
+        }
+        if ($fbd.ShowDialog($dlg) -eq [System.Windows.Forms.DialogResult]::OK) {
+            $txtExportDir.Text = $fbd.SelectedPath
+        }
+        $fbd.Dispose()
+    })
+
+    $chkExportVirtual.Add_CheckedChanged({ & $populateExportList })
+    $btnExportRefresh.Add_Click({ & $populateExportList })
+
+    $btnExportConfirm.Add_Click({
+        $checkedItems = @($lvExport.CheckedItems)
+        if ($checkedItems.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show($dlg, 'Please check at least one printer to export.', 'No Printers Checked', 'OK', 'Information') | Out-Null
+            return
+        }
+
+        $destText = $txtExportDir.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($destText)) {
+            [System.Windows.Forms.MessageBox]::Show($dlg, 'Please enter or browse an Export Folder path.', 'Missing Export Folder', 'OK', 'Warning') | Out-Null
+            $txtExportDir.Focus()
+            return
+        }
+
+        $selectedObjects = @($checkedItems | ForEach-Object { $_.Tag } | Where-Object { $null -ne $_ })
+        $itTitle = $txtItUnit.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($itTitle)) {
+            $itTitle = 'Centre for IT Services (CITS) - University of Sri Jayewardenepura'
+        }
+        $deptVal = $txtDept.Text.Trim()
+
+        $btnExportConfirm.Enabled = $false
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+        $res = $null
+        try {
+            $res = Export-LocalPrinterDrivers -SelectedPrinters $selectedObjects -DestinationFolder $destText -ItUnitTitle $itTitle -DepartmentName $deptVal
+        }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show($dlg, "Export failed:`r`n$($_.Exception.Message)", 'Export Error', 'OK', 'Error') | Out-Null
+            $btnExportConfirm.Enabled = $true
+            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+            return
+        }
+
+        if ($chkLoadIntoBuilder.Checked -and $null -ne $res) {
+            foreach ($entry in @($res.ExportedEntries)) {
+                $existingIdx = -1
+                for ($i = 0; $i -lt $Script:ConfiguredPrinters.Count; $i++) {
+                    if ($Script:ConfiguredPrinters[$i].displayName.Equals($entry.displayName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $existingIdx = $i
+                        break
+                    }
+                }
+                if ($existingIdx -ge 0) {
+                    $Script:ConfiguredPrinters[$existingIdx] = $entry
+                }
+                else {
+                    $Script:ConfiguredPrinters.Add($entry)
+                }
+            }
+            Refresh-PrintersListView
+        }
+
+        $btnExportConfirm.Enabled = $true
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+        $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $dlg.Close()
+
+        $msgLines = New-Object System.Collections.Generic.List[string]
+        $msgLines.Add("Exported $($res.ExportedEntries.Count) printer(s) successfully!")
+        $msgLines.Add('')
+        $msgLines.Add("Export Folder: $($res.DestinationFolder)")
+        $msgLines.Add("Unique Driver Folders Copied: $($res.UniqueDriverFolders)")
+        $msgLines.Add("Built-in Windows Drivers: $($res.BuiltInCount)")
+        if (@($res.Warnings).Count -gt 0) {
+            $msgLines.Add('')
+            $msgLines.Add('Warnings (use Edit Selected to fix before building DVD):')
+            foreach ($w in @($res.Warnings)) {
+                $msgLines.Add("- $w")
+            }
+        }
+        $msgLines.Add('')
+        if ($chkLoadIntoBuilder.Checked) {
+            $msgLines.Add("All exported printers have been loaded into the Builder. Confirm Department Name and click 'Generate DVD Folder'.")
+        }
+        else {
+            $msgLines.Add("To build a DVD later or on another PC, click 'Load printers.json...' and open:")
+            $msgLines.Add($res.PrintersJsonPath)
+        }
+
+        $iconType = if (@($res.Warnings).Count -gt 0) { [System.Windows.Forms.MessageBoxIcon]::Warning } else { [System.Windows.Forms.MessageBoxIcon]::Information }
+        [System.Windows.Forms.MessageBox]::Show($form, ($msgLines -join "`r`n"), 'Printer Drivers Exported', [System.Windows.Forms.MessageBoxButtons]::OK, $iconType) | Out-Null
+
+        if (-not $chkLoadIntoBuilder.Checked) {
+            Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $res.DestinationFolder + '"')
+        }
+    })
+
+    & $populateExportList
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+$btnExportLocal.Add_Click({
+    Show-ExportLocalDriversDialog
+})
+
 $btnLoadJson.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
     $dlg.Title = 'Load Existing Department printers.json'
@@ -1830,7 +2854,7 @@ $btnLoadJson.Add_Click({
     if ($loaded.PSObject.Properties['itUnitTitle'] -and -not [string]::IsNullOrWhiteSpace([string]$loaded.itUnitTitle)) {
         $txtItUnit.Text = [string]$loaded.itUnitTitle
     }
-    if ($loaded.PSObject.Properties['department']) {
+    if ($loaded.PSObject.Properties['department'] -and -not [string]::IsNullOrWhiteSpace([string]$loaded.department)) {
         $Script:SuppressDeptSuggest = $true
         try {
             $txtDept.Text = [string]$loaded.department
@@ -1856,38 +2880,68 @@ $btnLoadJson.Add_Click({
 
     foreach ($lp in $loadedPrinters) {
         $relInf = ([string]$lp.infRelativePath).TrimStart('\', '/')
-        $resolvedInf = [System.IO.Path]::GetFullPath((Join-Path $jsonDir $relInf))
+        $isBuiltIn = ($lp.PSObject.Properties['isBuiltIn'] -and [bool]$lp.isBuiltIn) -or
+            ($relInf.Trim().Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase))
 
-        $drvRoot = Split-Path -Parent $resolvedInf
-        $relParts = @($relInf -split '[\\/]' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        if ($relParts.Count -ge 3 -and $relParts[0].Equals('Drivers', [System.StringComparison]::OrdinalIgnoreCase)) {
-            $candidateRoot = Join-Path (Join-Path $jsonDir 'Drivers') $relParts[1]
-            if (Test-PathInsideDirectory -ChildPath $resolvedInf -ParentDirectory $candidateRoot) {
-                $drvRoot = [System.IO.Path]::GetFullPath($candidateRoot)
+        $portNum = 9100
+        if ($lp.PSObject.Properties['portNumber']) {
+            $pnParsed = 0
+            if ([int]::TryParse([string]$lp.portNumber, [ref]$pnParsed) -and $pnParsed -ge 1 -and $pnParsed -le 65535) {
+                $portNum = $pnParsed
             }
         }
 
-        if (-not (Test-Path -LiteralPath $resolvedInf -PathType Leaf)) {
-            $missingWarnings.Add("$($lp.displayName) -> $resolvedInf")
+        if ($isBuiltIn) {
+            $resolvedInf = 'BUILTIN'
+            $drvRoot = ''
+        }
+        elseif ([string]::IsNullOrWhiteSpace($relInf)) {
+            $resolvedInf = ''
+            $drvRoot = ''
+            $missingWarnings.Add("$($lp.displayName) -> (No .INF exported; browse manually)")
+        }
+        else {
+            $resolvedInf = [System.IO.Path]::GetFullPath((Join-Path $jsonDir $relInf))
+
+            $drvRoot = Split-Path -Parent $resolvedInf
+            $relParts = @($relInf -split '[\\/]' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($relParts.Count -ge 3 -and $relParts[0].Equals('Drivers', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $candidateRoot = Join-Path (Join-Path $jsonDir 'Drivers') $relParts[1]
+                if (Test-PathInsideDirectory -ChildPath $resolvedInf -ParentDirectory $candidateRoot) {
+                    $drvRoot = [System.IO.Path]::GetFullPath($candidateRoot)
+                }
+            }
+
+            if (-not (Test-Path -LiteralPath $resolvedInf -PathType Leaf)) {
+                $missingWarnings.Add("$($lp.displayName) -> $resolvedInf")
+            }
         }
 
         $Script:ConfiguredPrinters.Add([PSCustomObject]@{
             displayName    = [string]$lp.displayName
             modelLabel     = [string]$lp.modelLabel
             ipAddress      = [string]$lp.ipAddress
+            portNumber     = $portNum
             driverName     = [string]$lp.driverName
             infFullPath    = $resolvedInf
             driverRootPath = $drvRoot
+            isBuiltIn      = $isBuiltIn
         })
     }
 
     Refresh-PrintersListView
 
+    if ($lvPrinters.Items.Count -gt 0) {
+        $lvPrinters.Items[0].Selected = $true
+        $lvPrinters.Items[0].Focused = $true
+        Begin-EditSelectedPrinter
+    }
+
     if ($missingWarnings.Count -gt 0) {
         [System.Windows.Forms.MessageBox]::Show(
             "Loaded $($Script:ConfiguredPrinters.Count) printer(s), but the following referenced .INF files were not found on disk:`r`n`r`n" +
             ($missingWarnings -join "`r`n") +
-            "`r`n`r`nUse 'Edit Selected' to re-browse missing driver files before generating a new CD folder.",
+            "`r`n`r`nUse 'Edit Selected' to re-browse missing driver files before generating a new DVD folder.",
             'Loaded with Missing Driver Files',
             'OK',
             'Warning'
@@ -1911,7 +2965,7 @@ $btnGenerate.Add_Click({
 
     $outDir = Get-DepartmentOutputFolderPath -DepartmentName $dept
     if ($Script:ConfiguredPrinters.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show('Please add at least one printer before generating the CD folder.', 'No Printers', 'OK', 'Warning') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show('Please add at least one printer before generating the DVD folder.', 'No Printers', 'OK', 'Warning') | Out-Null
         return
     }
 
@@ -1933,21 +2987,26 @@ $btnGenerate.Add_Click({
 
     # Validate every configured printer
     foreach ($p in $Script:ConfiguredPrinters) {
+        $isBuiltInItem = ($p.PSObject.Properties['isBuiltIn'] -and [bool]$p.isBuiltIn) -or
+            ($p.PSObject.Properties['infFullPath'] -and ([string]$p.infFullPath).Trim().Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase))
+
         if (-not (Test-ValidIPv4 -IpAddress $p.ipAddress)) {
-            [System.Windows.Forms.MessageBox]::Show("Printer '$($p.displayName)' has an invalid IPv4 address: '$($p.ipAddress)'.", 'Validation Error', 'OK', 'Warning') | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("Printer '$($p.displayName)' has an invalid IPv4 address: '$($p.ipAddress)'. Use 'Edit Selected' to enter a valid IPv4 address.", 'Validation Error', 'OK', 'Warning') | Out-Null
             return
         }
-        if (-not (Test-Path -LiteralPath $p.infFullPath -PathType Leaf)) {
-            [System.Windows.Forms.MessageBox]::Show("Driver .INF file for '$($p.displayName)' was not found:`r`n$($p.infFullPath)", 'Missing Driver File', 'OK', 'Error') | Out-Null
-            return
-        }
-        if (-not (Test-Path -LiteralPath $p.driverRootPath -PathType Container)) {
-            [System.Windows.Forms.MessageBox]::Show("Driver Root Folder for '$($p.displayName)' was not found:`r`n$($p.driverRootPath)", 'Missing Driver Folder', 'OK', 'Error') | Out-Null
-            return
-        }
-        if (-not (Test-PathInsideDirectory -ChildPath $p.infFullPath -ParentDirectory $p.driverRootPath)) {
-            [System.Windows.Forms.MessageBox]::Show("The .INF file for '$($p.displayName)' is not inside its Driver Root Folder.", 'Invalid Driver Folder', 'OK', 'Error') | Out-Null
-            return
+        if (-not $isBuiltInItem) {
+            if ([string]::IsNullOrWhiteSpace($p.infFullPath) -or -not (Test-Path -LiteralPath $p.infFullPath -PathType Leaf)) {
+                [System.Windows.Forms.MessageBox]::Show("Driver .INF file for '$($p.displayName)' was not found:`r`n$($p.infFullPath)", 'Missing Driver File', 'OK', 'Error') | Out-Null
+                return
+            }
+            if ([string]::IsNullOrWhiteSpace($p.driverRootPath) -or -not (Test-Path -LiteralPath $p.driverRootPath -PathType Container)) {
+                [System.Windows.Forms.MessageBox]::Show("Driver Root Folder for '$($p.displayName)' was not found:`r`n$($p.driverRootPath)", 'Missing Driver Folder', 'OK', 'Error') | Out-Null
+                return
+            }
+            if (-not (Test-PathInsideDirectory -ChildPath $p.infFullPath -ParentDirectory $p.driverRootPath)) {
+                [System.Windows.Forms.MessageBox]::Show("The .INF file for '$($p.displayName)' is not inside its Driver Root Folder.", 'Invalid Driver Folder', 'OK', 'Error') | Out-Null
+                return
+            }
         }
     }
 
@@ -1964,8 +3023,8 @@ $btnGenerate.Add_Click({
         $driversBaseDir = Join-Path $sysDir 'Drivers'
         $destAutorun = Join-Path $outDirFull 'autorun.inf'
 
-        if (-not (Test-Path -LiteralPath $outDirFull -PathType Container)) {
-            New-Item -Path $outDirFull -ItemType Directory -Force | Out-Null
+        if (-not [System.IO.Directory]::Exists($outDirFull)) {
+            [void][System.IO.Directory]::CreateDirectory($outDirFull)
         }
 
         # Clear Hidden/ReadOnly attributes before overwriting existing regeneration artifacts
@@ -1981,11 +3040,11 @@ $btnGenerate.Add_Click({
             Clear-HiddenReadOnlyAttribute -TargetPath $existingItem
         }
 
-        if (-not (Test-Path -LiteralPath $sysDir -PathType Container)) {
-            New-Item -Path $sysDir -ItemType Directory -Force | Out-Null
+        if (-not [System.IO.Directory]::Exists($sysDir)) {
+            [void][System.IO.Directory]::CreateDirectory($sysDir)
         }
-        if (-not (Test-Path -LiteralPath $driversBaseDir -PathType Container)) {
-            New-Item -Path $driversBaseDir -ItemType Directory -Force | Out-Null
+        if (-not [System.IO.Directory]::Exists($driversBaseDir)) {
+            [void][System.IO.Directory]::CreateDirectory($driversBaseDir)
         }
 
         # Copy root launcher, autorun.inf, and _System\Install-Printers.ps1
@@ -2009,13 +3068,40 @@ $btnGenerate.Add_Click({
 
         $jsonPrinters = New-Object System.Collections.Generic.List[object]
         foreach ($p in $Script:ConfiguredPrinters) {
+            $isBuiltInItem = ($p.PSObject.Properties['isBuiltIn'] -and [bool]$p.isBuiltIn) -or
+                ($p.PSObject.Properties['infFullPath'] -and ([string]$p.infFullPath).Trim().Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase))
+
+            $pPortNum = 9100
+            if ($p.PSObject.Properties['portNumber']) {
+                $pnParsed = 0
+                if ([int]::TryParse([string]$p.portNumber, [ref]$pnParsed) -and $pnParsed -ge 1 -and $pnParsed -le 65535) {
+                    $pPortNum = $pnParsed
+                }
+            }
+
+            if ($isBuiltInItem) {
+                $jsonPrinters.Add([PSCustomObject]@{
+                    displayName     = $p.displayName
+                    modelLabel      = $p.modelLabel
+                    ipAddress       = $p.ipAddress
+                    portNumber      = $pPortNum
+                    driverName      = $p.driverName
+                    infRelativePath = 'BUILTIN'
+                    isBuiltIn       = $true
+                })
+                continue
+            }
+
             $normRoot = Normalize-DirectoryPath -Path $p.driverRootPath
             if (-not $rootToSubfolderMap.ContainsKey($normRoot)) {
-                $baseName = Get-SanitizedFolderName -Name (Split-Path -Leaf $p.driverRootPath) -Fallback 'Driver'
+                $baseName = Get-ShortDriverFolderName -Name (Split-Path -Leaf $p.driverRootPath) -Fallback 'Driver'
                 $candidateName = $baseName
                 $suffix = 2
                 while (-not $usedSubfolderNames.Add($candidateName)) {
-                    $candidateName = "${baseName}_$suffix"
+                    $suffixStr = "_$suffix"
+                    $maxPrefix = [Math]::Max(1, (32 - $suffixStr.Length))
+                    $trimmedBase = if ($baseName.Length -gt $maxPrefix) { $baseName.Substring(0, $maxPrefix).Trim('_', '.') } else { $baseName }
+                    $candidateName = "$trimmedBase$suffixStr"
                     $suffix++
                 }
                 $destDriverDir = Join-Path $driversBaseDir $candidateName
@@ -2035,8 +3121,10 @@ $btnGenerate.Add_Click({
                 displayName     = $p.displayName
                 modelLabel      = $p.modelLabel
                 ipAddress       = $p.ipAddress
+                portNumber      = $pPortNum
                 driverName      = $p.driverName
                 infRelativePath = $infRelPath
+                isBuiltIn       = $false
             })
         }
 
@@ -2062,7 +3150,7 @@ $btnGenerate.Add_Click({
             }
         }
 
-        $summaryMsg = "Department CD folder generated successfully!`r`n`r`nFolder: $outDirFull`r`nPrinters: $($jsonPrinters.Count)`r`nUnique Driver Folders Copied: $($rootToSubfolderMap.Count)"
+        $summaryMsg = "Department DVD folder generated successfully!`r`n`r`nFolder: $outDirFull`r`nPrinters: $($jsonPrinters.Count)`r`nUnique Driver Folders Copied: $($rootToSubfolderMap.Count)"
         if ($isoCreated) {
             $summaryMsg += "`r`nISO Image: $isoPath"
         }
@@ -2072,7 +3160,7 @@ $btnGenerate.Add_Click({
 
         [System.Windows.Forms.MessageBox]::Show(
             $summaryMsg,
-            'CD Package Ready',
+            'DVD Package Ready',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             $(if ([string]::IsNullOrWhiteSpace($isoWarning)) { [System.Windows.Forms.MessageBoxIcon]::Information } else { [System.Windows.Forms.MessageBoxIcon]::Warning })
         ) | Out-Null
@@ -2086,7 +3174,7 @@ $btnGenerate.Add_Click({
     }
     catch {
         [System.Windows.Forms.MessageBox]::Show(
-            "Failed to generate CD folder:`r`n$($_.Exception.Message)",
+            "Failed to generate DVD folder:`r`n$($_.Exception.Message)",
             'Build Error',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error

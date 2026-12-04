@@ -5,8 +5,12 @@
 .DESCRIPTION
     Reads printers.json from $PSScriptRoot and installs selected network printers
     using native PrintManagement cmdlets and pnputil.exe. Runs safely from a
-    read-only CD-ROM without writing any files or logs to $PSScriptRoot.
+    read-only DVD without writing any files or logs to $PSScriptRoot.
 #>
+
+param(
+    [string]$ReadySignalFile = ''
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,7 +24,62 @@ if ([string]::IsNullOrWhiteSpace($Script:ScriptRoot)) {
     $Script:ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 }
 
-$Script:LogFilePath = Join-Path $env:TEMP 'CITS_PrinterSetup.log'
+function Get-SafeTempDirectory {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    try {
+        $rawTemp = [System.IO.Path]::GetTempPath().TrimEnd('\', '/')
+        if (-not [string]::IsNullOrWhiteSpace($rawTemp)) {
+            $expanded = $rawTemp
+            try {
+                $fso = New-Object -ComObject Scripting.FileSystemObject
+                try {
+                    $expanded = $fso.GetFolder($rawTemp).Path
+                }
+                finally {
+                    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($fso)
+                }
+            }
+            catch {
+                $expanded = $rawTemp
+            }
+            $candidates.Add($expanded)
+            $candidates.Add($rawTemp)
+        }
+    }
+    catch {
+        # Ignore GetTempPath errors
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+        $candidates.Add((Join-Path $env:SystemRoot 'Temp'))
+    }
+
+    foreach ($cand in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($cand) -or -not [System.IO.Directory]::Exists($cand)) {
+            continue
+        }
+        $probeFile = Join-Path $cand ('cits_probe_' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            [System.IO.File]::WriteAllText($probeFile, 'ok', (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::Delete($probeFile)
+            return $cand
+        }
+        catch {
+            try {
+                if ([System.IO.File]::Exists($probeFile)) {
+                    [System.IO.File]::Delete($probeFile)
+                }
+            }
+            catch {}
+        }
+    }
+
+    return ([System.IO.Path]::GetTempPath().TrimEnd('\', '/'))
+}
+
+$Script:ReadySignalFile = $ReadySignalFile
+$Script:SafeTempDir = Get-SafeTempDirectory
+$Script:LogFilePath = Join-Path $Script:SafeTempDir 'CITS_PrinterSetup.log'
 $Script:LogTextBox = $null
 $Script:PendingLogLines = New-Object System.Collections.Generic.List[string]
 $Script:IsInstalling = $false
@@ -65,13 +124,26 @@ function Write-SetupLog {
     }
 }
 
+function Clear-ReadySignalFile {
+    if (-not [string]::IsNullOrWhiteSpace($Script:ReadySignalFile)) {
+        try {
+            if ([System.IO.File]::Exists($Script:ReadySignalFile)) {
+                [System.IO.File]::Delete($Script:ReadySignalFile)
+            }
+        }
+        catch {
+            # Ignore ready flag cleanup failures
+        }
+    }
+}
+
 function Load-BitmapNoLock {
     param(
         [Parameter(Mandatory = $true)]
         [string]$ImagePath
     )
 
-    if (-not (Test-Path -LiteralPath $ImagePath -PathType Leaf)) {
+    if (-not [System.IO.File]::Exists($ImagePath)) {
         return $null
     }
 
@@ -153,60 +225,273 @@ function Test-IsAdministrator {
 
 function Get-ActiveDefaultPrinterName {
     try {
-        $def = Get-CimInstance -ClassName Win32_Printer -Filter 'Default = True' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -ne $def -and -not [string]::IsNullOrWhiteSpace([string]$def.Name)) {
-            return [string]$def.Name
+        $regWin = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows' -Name 'Device' -ErrorAction SilentlyContinue
+        if ($null -ne $regWin -and $regWin.PSObject.Properties['Device']) {
+            $devRaw = [string]$regWin.Device
+            if (-not [string]::IsNullOrWhiteSpace($devRaw)) {
+                $defName = ($devRaw -split ',')[0].Trim()
+                if (-not [string]::IsNullOrWhiteSpace($defName)) {
+                    return $defName
+                }
+            }
         }
     }
     catch {
-        # Ignore CIM query failures
+        # Ignore registry default printer read errors
     }
     return ''
+}
+
+function Get-InstalledPrintersSnapshot {
+    $printersByName = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $allPrinters = New-Object System.Collections.Generic.List[object]
+    $portsByName = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    try {
+        foreach ($rk in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Print\Printers' -ErrorAction SilentlyContinue)) {
+            if ($null -eq $rk -or [string]$rk.PSChildName -match '^S-1-5-') { continue }
+            $props = Get-ItemProperty -LiteralPath $rk.PSPath -ErrorAction SilentlyContinue
+            if ($null -eq $props -or -not $props.PSObject.Properties['Name']) { continue }
+            $rName = ([string]$props.Name).Trim()
+            if ([string]::IsNullOrWhiteSpace($rName) -or $rName -match '^S-1-5-') { continue }
+            $rPort = if ($props.PSObject.Properties['Port']) { [string]$props.Port } else { '' }
+            $rDrv = if ($props.PSObject.Properties['Printer Driver']) { [string]$props.'Printer Driver' } else { '' }
+            $pObj = [PSCustomObject]@{
+                Name       = $rName
+                PortName   = $rPort
+                DriverName = $rDrv
+            }
+            $printersByName[$rName] = $pObj
+            $allPrinters.Add($pObj)
+        }
+    }
+    catch {
+        # Ignore registry printer enumeration errors
+    }
+
+    try {
+        foreach ($pk in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors\Standard TCP/IP Port\Ports' -ErrorAction SilentlyContinue)) {
+            if ($null -eq $pk -or [string]::IsNullOrWhiteSpace([string]$pk.PSChildName)) { continue }
+            $pProps = Get-ItemProperty -LiteralPath $pk.PSPath -ErrorAction SilentlyContinue
+            if ($null -eq $pProps) { continue }
+            $rHost = if ($pProps.PSObject.Properties['HostName']) { ([string]$pProps.HostName).Trim() } else { '' }
+            $rIp = if ($pProps.PSObject.Properties['IPAddress']) { ([string]$pProps.IPAddress).Trim() } else { '' }
+            $hostAddr = if (-not [string]::IsNullOrWhiteSpace($rHost)) { $rHost } else { $rIp }
+            $rPortNum = 9100
+            if ($pProps.PSObject.Properties['PortNumber']) {
+                $pnParsed = 0
+                if ([int]::TryParse([string]$pProps.PortNumber, [ref]$pnParsed) -and $pnParsed -ge 1 -and $pnParsed -le 65535) {
+                    $rPortNum = $pnParsed
+                }
+            }
+            $portsByName[[string]$pk.PSChildName] = [PSCustomObject]@{
+                Name               = [string]$pk.PSChildName
+                PrinterHostAddress = $hostAddr
+                PortNumber         = $rPortNum
+            }
+        }
+    }
+    catch {
+        # Ignore registry port enumeration errors
+    }
+
+    return [PSCustomObject]@{
+        PrintersByName = $printersByName
+        AllPrinters    = @($allPrinters.ToArray())
+        PortsByName    = $portsByName
+    }
+}
+
+function Get-PrinterDefaultPaperSize {
+    param(
+        [string]$PrinterName = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($PrinterName)) {
+        return ''
+    }
+
+    try {
+        $ps = New-Object System.Drawing.Printing.PrinterSettings
+        $ps.PrinterName = $PrinterName
+        if ($ps.IsValid -and $null -ne $ps.DefaultPageSettings -and $null -ne $ps.DefaultPageSettings.PaperSize) {
+            $paper = $ps.DefaultPageSettings.PaperSize
+            $kindStr = [string]$paper.Kind
+            if (-not [string]::IsNullOrWhiteSpace($kindStr) -and -not $kindStr.Equals('Custom', [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $kindStr
+            }
+            $nameStr = ([string]$paper.PaperName).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($nameStr)) {
+                return $nameStr
+            }
+        }
+    }
+    catch {
+        # Ignore GDI printer settings lookup failures
+    }
+
+    try {
+        $cfg = Get-PrintConfiguration -PrinterName $PrinterName -ErrorAction SilentlyContinue
+        if ($null -ne $cfg -and $cfg.PSObject.Properties['PaperSize'] -and -not [string]::IsNullOrWhiteSpace([string]$cfg.PaperSize)) {
+            return [string]$cfg.PaperSize
+        }
+    }
+    catch {
+        # Ignore CIM configuration lookup failures
+    }
+
+    return ''
+}
+
+function Get-PrinterPortNumber {
+    param(
+        [Parameter(Mandatory = $true)]
+        $PrinterConfig
+    )
+
+    $portNumber = 9100
+    if ($null -ne $PrinterConfig -and $PrinterConfig.PSObject.Properties['portNumber']) {
+        $parsed = 0
+        if ([int]::TryParse([string]$PrinterConfig.portNumber, [ref]$parsed) -and $parsed -ge 1 -and $parsed -le 65535) {
+            $portNumber = $parsed
+        }
+    }
+    return $portNumber
+}
+
+function Test-IsBuiltInDriverConfig {
+    param(
+        [Parameter(Mandatory = $true)]
+        $PrinterConfig
+    )
+
+    if ($null -ne $PrinterConfig -and $PrinterConfig.PSObject.Properties['isBuiltIn'] -and [bool]$PrinterConfig.isBuiltIn) {
+        return $true
+    }
+    if ($null -ne $PrinterConfig -and $PrinterConfig.PSObject.Properties['infRelativePath']) {
+        $rel = ([string]$PrinterConfig.infRelativePath).Trim()
+        if ($rel.Equals('BUILTIN', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Get-PrinterInstallStatus {
     param(
         [Parameter(Mandatory = $true)]
         $PrinterConfig,
-        [string]$ActiveDefaultName = ''
+        [string]$ActiveDefaultName = '',
+        $Snapshot = $null,
+        [switch]$AllowCimFallback
     )
 
     $result = [PSCustomObject]@{
-        Status = 'Not Installed'
-        Detail = 'Printer is not installed on this computer.'
+        Status             = 'Not Installed'
+        Detail             = 'Printer is not installed on this computer.'
+        EffectiveQueueName = ''
     }
 
     try {
+        if ($null -eq $Snapshot) {
+            $Snapshot = Get-InstalledPrintersSnapshot
+        }
+
         $targetName = [string]$PrinterConfig.displayName
-        $existingPrinter = Get-Printer -Name $targetName -ErrorAction SilentlyContinue
-        if ($null -eq $existingPrinter) {
-            return $result
+        $targetIp = ([string]$PrinterConfig.ipAddress).Trim()
+        $targetPort = Get-PrinterPortNumber -PrinterConfig $PrinterConfig
+
+        $existingPrinter = $null
+        if ($Snapshot.PrintersByName.ContainsKey($targetName)) {
+            $existingPrinter = $Snapshot.PrintersByName[$targetName]
+        }
+        elseif ($AllowCimFallback -or @($Snapshot.AllPrinters).Count -eq 0) {
+            try {
+                $existingPrinter = Get-Printer -Name $targetName -ErrorAction SilentlyContinue
+            }
+            catch {
+                $existingPrinter = $null
+            }
         }
 
-        $port = $null
-        if (-not [string]::IsNullOrWhiteSpace($existingPrinter.PortName)) {
-            $port = Get-PrinterPort -Name $existingPrinter.PortName -ErrorAction SilentlyContinue
-        }
+        if ($null -ne $existingPrinter) {
+            $result.EffectiveQueueName = [string]$existingPrinter.Name
+            $port = $null
+            if (-not [string]::IsNullOrWhiteSpace([string]$existingPrinter.PortName)) {
+                $pNameKey = [string]$existingPrinter.PortName
+                if ($Snapshot.PortsByName.ContainsKey($pNameKey)) {
+                    $port = $Snapshot.PortsByName[$pNameKey]
+                }
+                else {
+                    try {
+                        $port = Get-PrinterPort -Name $pNameKey -ErrorAction SilentlyContinue
+                    }
+                    catch {
+                        $port = $null
+                    }
+                }
+            }
 
-        if ($null -ne $port -and $port.PSObject.Properties['PrinterHostAddress']) {
-            $hostAddr = [string]$port.PrinterHostAddress
-            if (-not [string]::IsNullOrWhiteSpace($hostAddr) -and $hostAddr.Trim() -eq ([string]$PrinterConfig.ipAddress).Trim()) {
-                if (-not [string]::IsNullOrWhiteSpace($ActiveDefaultName) -and $ActiveDefaultName.Equals($targetName, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $result.Status = 'Installed (Default)'
-                    $result.Detail = 'Installed and currently set as your Windows default printer.'
+            if ($null -ne $port -and $port.PSObject.Properties['PrinterHostAddress']) {
+                $hostAddr = [string]$port.PrinterHostAddress
+                $portMatch = $true
+                if ($targetPort -ne 9100 -and $port.PSObject.Properties['PortNumber']) {
+                    $portMatch = ([int]$port.PortNumber -eq $targetPort)
+                }
+                if (-not [string]::IsNullOrWhiteSpace($hostAddr) -and $hostAddr.Trim() -eq $targetIp -and $portMatch) {
+                    if (-not [string]::IsNullOrWhiteSpace($ActiveDefaultName) -and $ActiveDefaultName.Equals([string]$existingPrinter.Name, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $result.Status = 'Installed (Default)'
+                        $result.Detail = 'Installed and currently set as your Windows default printer.'
+                        return $result
+                    }
+                    $result.Status = 'Installed'
+                    $result.Detail = 'Installed and ready to print.'
                     return $result
                 }
-                $result.Status = 'Installed'
-                $result.Detail = 'Installed and ready to print.'
+                $result.Status = 'Needs Repair'
+                $result.Detail = "Printer queue exists but points to port '$($existingPrinter.PortName)' instead of $targetIp."
                 return $result
             }
+
             $result.Status = 'Needs Repair'
-            $result.Detail = "Printer queue exists but points to port '$($existingPrinter.PortName)' instead of $($PrinterConfig.ipAddress)."
+            $result.Detail = "Printer queue exists on non-TCP/IP or missing port '$($existingPrinter.PortName)'."
             return $result
         }
 
-        $result.Status = 'Needs Repair'
-        $result.Detail = "Printer queue exists on non-TCP/IP or missing port '$($existingPrinter.PortName)'."
+        # Fallback: match any already-installed printer on this PC pointing to the same IP (and port)
+        $matchingPortNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($pt in $Snapshot.PortsByName.Values) {
+            if ($null -ne $pt -and $pt.PSObject.Properties['PrinterHostAddress']) {
+                $pHost = ([string]$pt.PrinterHostAddress).Trim()
+                if ($pHost -eq $targetIp) {
+                    $pNumMatch = $true
+                    if ($targetPort -ne 9100 -and $pt.PSObject.Properties['PortNumber']) {
+                        $pNumMatch = ([int]$pt.PortNumber -eq $targetPort)
+                    }
+                    if ($pNumMatch -and -not [string]::IsNullOrWhiteSpace([string]$pt.Name)) {
+                        [void]$matchingPortNames.Add([string]$pt.Name)
+                    }
+                }
+            }
+        }
+
+        if ($matchingPortNames.Count -gt 0) {
+            foreach ($pr in @($Snapshot.AllPrinters)) {
+                if ($null -ne $pr -and -not [string]::IsNullOrWhiteSpace([string]$pr.PortName) -and $matchingPortNames.Contains([string]$pr.PortName)) {
+                    $matchedQueueName = [string]$pr.Name
+                    $result.EffectiveQueueName = $matchedQueueName
+                    if (-not [string]::IsNullOrWhiteSpace($ActiveDefaultName) -and $ActiveDefaultName.Equals($matchedQueueName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $result.Status = 'Installed (Default)'
+                        $result.Detail = "Installed as '$matchedQueueName' ($targetIp) and currently set as default."
+                        return $result
+                    }
+                    $result.Status = 'Installed'
+                    $result.Detail = "Installed on this PC as '$matchedQueueName' ($targetIp)."
+                    return $result
+                }
+            }
+        }
+
         return $result
     }
     catch {
@@ -347,23 +632,30 @@ function Invoke-StageDriverWithPnpUtil {
         [string]$InfFullPath
     )
 
-    $guid = [Guid]::NewGuid().ToString('N')
-    $stdOutFile = Join-Path $env:TEMP ("cits_pnputil_out_$guid.txt")
-    $stdErrFile = Join-Path $env:TEMP ("cits_pnputil_err_$guid.txt")
     $pnputilExe = Join-Path $env:SystemRoot 'System32\pnputil.exe'
-    if (-not (Test-Path -LiteralPath $pnputilExe -PathType Leaf)) {
+    if (-not [System.IO.File]::Exists($pnputilExe)) {
         $pnputilExe = 'pnputil.exe'
     }
 
+    $proc = $null
     try {
         $quotedInf = '"' + $InfFullPath + '"'
         Write-SetupLog -Message "Executing: pnputil.exe /add-driver $quotedInf"
-        $proc = Start-Process -FilePath $pnputilExe `
-            -ArgumentList @('/add-driver', $quotedInf) `
-            -NoNewWindow `
-            -PassThru `
-            -RedirectStandardOutput $stdOutFile `
-            -RedirectStandardError $stdErrFile
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $pnputilExe
+        $psi.Arguments = "/add-driver $quotedInf"
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
+
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
 
         while (-not $proc.HasExited) {
             [System.Windows.Forms.Application]::DoEvents()
@@ -372,8 +664,8 @@ function Invoke-StageDriverWithPnpUtil {
         $proc.WaitForExit()
         $exitCode = [int]$proc.ExitCode
 
-        if (Test-Path -LiteralPath $stdOutFile -PathType Leaf) {
-            $outText = [System.IO.File]::ReadAllText($stdOutFile)
+        $outText = $outTask.GetAwaiter().GetResult()
+        if (-not [string]::IsNullOrWhiteSpace($outText)) {
             foreach ($line in ($outText -split "`r?`n")) {
                 if (-not [string]::IsNullOrWhiteSpace($line)) {
                     Write-SetupLog -Message ("  [pnputil stdout] " + $line.Trim())
@@ -381,8 +673,8 @@ function Invoke-StageDriverWithPnpUtil {
             }
         }
 
-        if (Test-Path -LiteralPath $stdErrFile -PathType Leaf) {
-            $errText = [System.IO.File]::ReadAllText($stdErrFile)
+        $errText = $errTask.GetAwaiter().GetResult()
+        if (-not [string]::IsNullOrWhiteSpace($errText)) {
             foreach ($line in ($errText -split "`r?`n")) {
                 if (-not [string]::IsNullOrWhiteSpace($line)) {
                     Write-SetupLog -Message ("  [pnputil stderr] " + $line.Trim()) -Level 'WARN'
@@ -396,10 +688,8 @@ function Invoke-StageDriverWithPnpUtil {
         }
     }
     finally {
-        foreach ($tmp in @($stdOutFile, $stdErrFile)) {
-            if (Test-Path -LiteralPath $tmp -PathType Leaf) {
-                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            }
+        if ($null -ne $proc) {
+            try { $proc.Dispose() } catch {}
         }
     }
 }
@@ -411,19 +701,41 @@ function Set-LegacyDefaultPrinter {
     )
 
     $regPath = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows'
-    if (-not (Test-Path -LiteralPath $regPath)) {
-        New-Item -Path $regPath -Force | Out-Null
-    }
-    Set-ItemProperty -Path $regPath -Name 'LegacyDefaultPrinterMode' -Value 1 -Type DWord -Force
-    Write-SetupLog -Message 'Disabled Windows auto-managed default printer (LegacyDefaultPrinterMode=1).'
-
-    $wshNetwork = New-Object -ComObject WScript.Network
     try {
-        $wshNetwork.SetDefaultPrinter($PrinterName)
+        if (-not (Test-Path -LiteralPath $regPath)) {
+            New-Item -Path $regPath -Force | Out-Null
+        }
+        Set-ItemProperty -Path $regPath -Name 'LegacyDefaultPrinterMode' -Value 1 -Type DWord -Force
+        Write-SetupLog -Message 'Disabled Windows auto-managed default printer (LegacyDefaultPrinterMode=1).'
     }
-    finally {
-        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wshNetwork)
+    catch {
+        Write-SetupLog -Message "Could not set LegacyDefaultPrinterMode=1: $($_.Exception.Message)" -Level 'WARN'
     }
+
+    $wshDone = $false
+    try {
+        $wshNetwork = New-Object -ComObject WScript.Network
+        try {
+            $wshNetwork.SetDefaultPrinter($PrinterName)
+            $wshDone = $true
+        }
+        finally {
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wshNetwork)
+        }
+    }
+    catch {
+        Write-SetupLog -Message "WScript.Network SetDefaultPrinter failed ($($_.Exception.Message)); falling back to printui.dll." -Level 'WARN'
+    }
+
+    if (-not $wshDone) {
+        $rundll = Join-Path $env:SystemRoot 'System32\rundll32.exe'
+        $puiArg = 'printui.dll,PrintUIEntry /y /n "' + $PrinterName + '"'
+        $puiProc = Start-Process -FilePath $rundll -ArgumentList $puiArg -Wait -NoNewWindow -PassThru
+        if ($puiProc.ExitCode -ne 0) {
+            throw "printui.dll failed setting default printer '$PrinterName' (exit code $($puiProc.ExitCode))."
+        }
+    }
+
     Write-SetupLog -Message "Set '$PrinterName' as the Windows default printer."
 }
 
@@ -436,17 +748,400 @@ function Clear-LegacyDefaultPrinter {
     Write-SetupLog -Message 'Cleared Windows default printer assignment (Device removed, LegacyDefaultPrinterMode=0).'
 }
 
+function Test-PrinterPortReachable {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$IpAddress,
+        [int]$PortNumber = 9100,
+        [int]$TimeoutMs = 800
+    )
+
+    $trimmedIp = $IpAddress.Trim()
+    if ([string]::IsNullOrWhiteSpace($trimmedIp)) {
+        return $false
+    }
+
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $async = $client.BeginConnect($trimmedIp, $PortNumber, $null, $null)
+        if ($async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) {
+            $client.EndConnect($async)
+            return [bool]$client.Connected
+        }
+        return $false
+    }
+    catch {
+        return $false
+    }
+    finally {
+        try { $client.Close() } catch {}
+        try { $client.Dispose() } catch {}
+    }
+}
+
+function Invoke-PrinterTestPage {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PrinterName,
+        [string]$IpAddress = '',
+        [int]$PortNumber = 9100,
+        [switch]$SkipReachabilityCheck
+    )
+
+    if (-not $SkipReachabilityCheck -and -not [string]::IsNullOrWhiteSpace($IpAddress)) {
+        $reachable = Test-PrinterPortReachable -IpAddress $IpAddress -PortNumber $PortNumber -TimeoutMs 800
+        if (-not $reachable) {
+            return [PSCustomObject]@{
+                Success = $false
+                Offline = $true
+                Message = "Printer '$PrinterName' ($IpAddress`:$PortNumber) did not respond on the network."
+            }
+        }
+    }
+
+    try {
+        $escapedName = $PrinterName.Replace('\', '\\').Replace("'", "\'")
+        $cimPrinter = Get-CimInstance -ClassName Win32_Printer -Filter "Name = '$escapedName'" -ErrorAction Stop | Select-Object -First 1
+        if ($null -eq $cimPrinter) {
+            throw "Printer queue '$PrinterName' could not be found via WMI."
+        }
+
+        $res = Invoke-CimMethod -InputObject $cimPrinter -MethodName PrintTestPage -ErrorAction Stop
+        $retVal = 0
+        if ($null -ne $res -and $res.PSObject.Properties['ReturnValue']) {
+            $retVal = [int]$res.ReturnValue
+        }
+        if ($retVal -ne 0) {
+            throw "Windows returned error code $retVal while sending the test page."
+        }
+
+        Write-SetupLog -Message "Sent Windows test page to '$PrinterName'."
+        return [PSCustomObject]@{
+            Success = $true
+            Offline = $false
+            Message = "Test page sent to '$PrinterName'."
+        }
+    }
+    catch {
+        $cimErr = $_.Exception.Message
+        Write-SetupLog -Message "CIM PrintTestPage failed for '$PrinterName' ($cimErr); trying printui.dll fallback." -Level 'WARN'
+        try {
+            $rundll = Join-Path $env:SystemRoot 'System32\rundll32.exe'
+            $puiArg = 'printui.dll,PrintUIEntry /k /n "' + $PrinterName + '"'
+            $puiProc = Start-Process -FilePath $rundll -ArgumentList $puiArg -Wait -NoNewWindow -PassThru
+            if ($puiProc.ExitCode -eq 0) {
+                Write-SetupLog -Message "Sent Windows test page to '$PrinterName' via printui.dll fallback."
+                return [PSCustomObject]@{
+                    Success = $true
+                    Offline = $false
+                    Message = "Test page sent to '$PrinterName'."
+                }
+            }
+            $cimErr = "printui.dll exited with code $($puiProc.ExitCode)"
+        }
+        catch {
+            $cimErr = $_.Exception.Message
+        }
+
+        Write-SetupLog -Message "Failed to send test page to '$PrinterName': $cimErr" -Level 'ERROR'
+        return [PSCustomObject]@{
+            Success = $false
+            Offline = $false
+            Message = $cimErr
+        }
+    }
+}
+
+function Test-IsVirtualPrinterItem {
+    param(
+        [string]$PrinterName = '',
+        [string]$PortName = '',
+        [string]$DriverName = ''
+    )
+
+    $nameCheck = $PrinterName.Trim()
+    $portCheck = $PortName.Trim()
+    $drvCheck = $DriverName.Trim()
+
+    if ($portCheck -match '^(PORTPROMPT:|FILE:|SHRFAX:|NUL:|AD_Port)' -or $portCheck -like '*OneNote*') {
+        return $true
+    }
+    if ($nameCheck -match '^(Microsoft Print to PDF|Microsoft XPS Document Writer|Fax|OneNote|Send To OneNote|AnyDesk|Adobe PDF|Foxit.*PDF|CutePDF|Bullzip|S-1-5-)' ) {
+        return $true
+    }
+    if ($drvCheck -match '(Microsoft Print To PDF|Microsoft XPS Document Writer|Microsoft Shared Fax|OneNote|AnyDesk)') {
+        return $true
+    }
+    return $false
+}
+
+function Show-InstalledPrintersDialog {
+    param(
+        [System.Windows.Forms.Form]$OwnerForm
+    )
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "This PC's Installed Printers"
+    $dlg.Size = New-Object System.Drawing.Size(760, 440)
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.BackColor = [System.Drawing.Color]::White
+    $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+
+    $lblSub = New-Object System.Windows.Forms.Label
+    $lblSub.Location = New-Object System.Drawing.Point(16, 14)
+    $lblSub.Size = New-Object System.Drawing.Size(712, 22)
+    $lblSub.Text = 'Printers currently installed on this computer. Select a printer to set it as default or print a test page.'
+    $lblSub.ForeColor = [System.Drawing.Color]::FromArgb(80, 88, 98)
+    $dlg.Controls.Add($lblSub)
+
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Location = New-Object System.Drawing.Point(16, 44)
+    $lv.Size = New-Object System.Drawing.Size(712, 276)
+    $lv.View = [System.Windows.Forms.View]::Details
+    $lv.FullRowSelect = $true
+    $lv.MultiSelect = $false
+    $lv.GridLines = $true
+    [void]$lv.Columns.Add('Printer Name', 185)
+    [void]$lv.Columns.Add('IP / Port', 125)
+    [void]$lv.Columns.Add('Paper Size', 85)
+    [void]$lv.Columns.Add('Driver', 225)
+    [void]$lv.Columns.Add('Default', 68)
+    $dlg.Controls.Add($lv)
+
+    $chkVirtual = New-Object System.Windows.Forms.CheckBox
+    $chkVirtual.Location = New-Object System.Drawing.Point(16, 330)
+    $chkVirtual.Size = New-Object System.Drawing.Size(260, 24)
+    $chkVirtual.Text = 'Show virtual && PDF printers'
+    $chkVirtual.Checked = $false
+    $dlg.Controls.Add($chkVirtual)
+
+    $btnPcDefault = New-Object System.Windows.Forms.Button
+    $btnPcDefault.Location = New-Object System.Drawing.Point(16, 360)
+    $btnPcDefault.Size = New-Object System.Drawing.Size(130, 34)
+    $btnPcDefault.Text = 'Set as Default'
+    $btnPcDefault.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnPcDefault)
+
+    $btnPcTest = New-Object System.Windows.Forms.Button
+    $btnPcTest.Location = New-Object System.Drawing.Point(156, 360)
+    $btnPcTest.Size = New-Object System.Drawing.Size(115, 34)
+    $btnPcTest.Text = 'Test Page'
+    $btnPcTest.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnPcTest)
+
+    $btnPcRefresh = New-Object System.Windows.Forms.Button
+    $btnPcRefresh.Location = New-Object System.Drawing.Point(516, 360)
+    $btnPcRefresh.Size = New-Object System.Drawing.Size(100, 34)
+    $btnPcRefresh.Text = 'Refresh'
+    $btnPcRefresh.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnPcRefresh)
+
+    $btnPcClose = New-Object System.Windows.Forms.Button
+    $btnPcClose.Location = New-Object System.Drawing.Point(628, 360)
+    $btnPcClose.Size = New-Object System.Drawing.Size(100, 34)
+    $btnPcClose.Text = 'Close'
+    $btnPcClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $btnPcClose.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $dlg.Controls.Add($btnPcClose)
+    $dlg.CancelButton = $btnPcClose
+
+    $populateList = {
+        $lv.Items.Clear()
+        $activeDef = Get-ActiveDefaultPrinterName
+        $portsByName = @{}
+        try {
+            foreach ($pt in @(Get-PrinterPort -ErrorAction SilentlyContinue)) {
+                if ($null -ne $pt -and -not [string]::IsNullOrWhiteSpace([string]$pt.Name)) {
+                    $portsByName[[string]$pt.Name] = $pt
+                }
+            }
+        }
+        catch {
+            $portsByName = @{}
+        }
+
+        if ($portsByName.Count -eq 0) {
+            try {
+                foreach ($pk in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors\Standard TCP/IP Port\Ports' -ErrorAction SilentlyContinue)) {
+                    if ($null -eq $pk -or [string]::IsNullOrWhiteSpace([string]$pk.PSChildName)) { continue }
+                    $pProps = Get-ItemProperty -LiteralPath $pk.PSPath -ErrorAction SilentlyContinue
+                    if ($null -eq $pProps) { continue }
+                    $rHost = if ($pProps.PSObject.Properties['HostName']) { ([string]$pProps.HostName).Trim() } else { '' }
+                    $rIp = if ($pProps.PSObject.Properties['IPAddress']) { ([string]$pProps.IPAddress).Trim() } else { '' }
+                    $hostAddr = if (-not [string]::IsNullOrWhiteSpace($rHost)) { $rHost } else { $rIp }
+                    $rPortNum = 9100
+                    if ($pProps.PSObject.Properties['PortNumber']) {
+                        $pnParsed = 0
+                        if ([int]::TryParse([string]$pProps.PortNumber, [ref]$pnParsed) -and $pnParsed -ge 1 -and $pnParsed -le 65535) {
+                            $rPortNum = $pnParsed
+                        }
+                    }
+                    $portsByName[[string]$pk.PSChildName] = [PSCustomObject]@{
+                        Name               = [string]$pk.PSChildName
+                        PrinterHostAddress = $hostAddr
+                        PortNumber         = $rPortNum
+                    }
+                }
+            }
+            catch {
+                # Ignore registry port fallback errors
+            }
+        }
+
+        $allPrinters = @()
+        try {
+            $allPrinters = @(Get-Printer -ErrorAction SilentlyContinue | Sort-Object Name)
+        }
+        catch {
+            $allPrinters = @()
+        }
+
+        if ($allPrinters.Count -eq 0) {
+            try {
+                $regPrinters = New-Object System.Collections.Generic.List[object]
+                foreach ($rk in @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Print\Printers' -ErrorAction SilentlyContinue)) {
+                    if ($null -eq $rk -or [string]$rk.PSChildName -match '^S-1-5-') { continue }
+                    $props = Get-ItemProperty -LiteralPath $rk.PSPath -ErrorAction SilentlyContinue
+                    if ($null -eq $props -or -not $props.PSObject.Properties['Name']) { continue }
+                    $rName = [string]$props.Name
+                    if ([string]::IsNullOrWhiteSpace($rName)) { continue }
+                    $rPort = if ($props.PSObject.Properties['Port']) { [string]$props.Port } else { '' }
+                    $rDrv = if ($props.PSObject.Properties['Printer Driver']) { [string]$props.'Printer Driver' } else { '' }
+                    $regPrinters.Add([PSCustomObject]@{
+                        Name       = $rName
+                        PortName   = $rPort
+                        DriverName = $rDrv
+                    })
+                }
+                $allPrinters = @($regPrinters | Sort-Object Name)
+            }
+            catch {
+                $allPrinters = @()
+            }
+        }
+
+        foreach ($pr in $allPrinters) {
+            if ($null -eq $pr) { continue }
+            $pName = [string]$pr.Name
+            if ($pName -match '^S-1-5-') { continue }
+            $pPortName = [string]$pr.PortName
+            $pDriver = [string]$pr.DriverName
+
+            if (-not $chkVirtual.Checked -and (Test-IsVirtualPrinterItem -PrinterName $pName -PortName $pPortName -DriverName $pDriver)) {
+                continue
+            }
+
+            $ipDisplay = $pPortName
+            $hostIp = ''
+            $portNum = 9100
+            if ($portsByName.ContainsKey($pPortName)) {
+                $ptObj = $portsByName[$pPortName]
+                if ($ptObj.PSObject.Properties['PrinterHostAddress'] -and -not [string]::IsNullOrWhiteSpace([string]$ptObj.PrinterHostAddress)) {
+                    $hostIp = ([string]$ptObj.PrinterHostAddress).Trim()
+                    $ipDisplay = $hostIp
+                }
+                if ($ptObj.PSObject.Properties['PortNumber'] -and [int]$ptObj.PortNumber -gt 0) {
+                    $portNum = [int]$ptObj.PortNumber
+                }
+            }
+
+            $isDefText = ''
+            if (-not [string]::IsNullOrWhiteSpace($activeDef) -and $activeDef.Equals($pName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $isDefText = 'Yes'
+            }
+
+            $paperSize = Get-PrinterDefaultPaperSize -PrinterName $pName
+            $paperDisplay = if (-not [string]::IsNullOrWhiteSpace($paperSize)) { $paperSize } else { '-' }
+
+            $lvi = New-Object System.Windows.Forms.ListViewItem($pName)
+            [void]$lvi.SubItems.Add($ipDisplay)
+            [void]$lvi.SubItems.Add($paperDisplay)
+            [void]$lvi.SubItems.Add($pDriver)
+            [void]$lvi.SubItems.Add($isDefText)
+            $lvi.Tag = [PSCustomObject]@{
+                Name       = $pName
+                IpAddress  = $hostIp
+                PortNumber = $portNum
+            }
+            [void]$lv.Items.Add($lvi)
+        }
+    }
+
+    $chkVirtual.Add_CheckedChanged({ & $populateList })
+    $btnPcRefresh.Add_Click({ & $populateList })
+
+    $btnPcDefault.Add_Click({
+        if ($lv.SelectedItems.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show($dlg, 'Please select a printer first.', 'No Printer Selected', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            return
+        }
+        $info = $lv.SelectedItems[0].Tag
+        try {
+            Set-LegacyDefaultPrinter -PrinterName $info.Name
+            & $populateList
+        }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show($dlg, "Could not set default printer:`r`n$($_.Exception.Message)", 'Default Printer Error', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        }
+    })
+
+    $btnPcTest.Add_Click({
+        if ($lv.SelectedItems.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show($dlg, 'Please select a printer first.', 'No Printer Selected', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            return
+        }
+        $info = $lv.SelectedItems[0].Tag
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+        try {
+            $tpRes = Invoke-PrinterTestPage -PrinterName $info.Name -IpAddress $info.IpAddress -PortNumber $info.PortNumber
+            if (-not $tpRes.Success -and $tpRes.Offline) {
+                $ans = [System.Windows.Forms.MessageBox]::Show(
+                    $dlg,
+                    "$($tpRes.Message)`r`n`r`nPlease check that the printer is powered on and connected. Send the test page anyway?",
+                    'Printer Appears Offline',
+                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                    [System.Windows.Forms.MessageBoxIcon]::Warning
+                )
+                if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                    $tpRes = Invoke-PrinterTestPage -PrinterName $info.Name -SkipReachabilityCheck
+                }
+                else {
+                    return
+                }
+            }
+            if ($tpRes.Success) {
+                [System.Windows.Forms.MessageBox]::Show($dlg, $tpRes.Message, 'Test Page Sent', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            }
+            else {
+                [System.Windows.Forms.MessageBox]::Show($dlg, $tpRes.Message, 'Test Page Failed', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            }
+        }
+        finally {
+            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+        }
+    })
+
+    & $populateList
+    [void]$dlg.ShowDialog($OwnerForm)
+    $dlg.Dispose()
+}
+
 # -------------------------------------------------------------------------
 # Top-Level Protected Startup (Never exit silently when launched hidden)
 # -------------------------------------------------------------------------
 try {
     Write-SetupLog -Message '=== CITS Self-Service Printer Installer Started ==='
     Write-SetupLog -Message "Script root: $Script:ScriptRoot"
+    Write-SetupLog -Message "Running as: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 
     if (-not (Test-IsAdministrator)) {
         Write-SetupLog -Message 'Installer launched without Administrator privileges.' -Level 'ERROR'
+        Clear-ReadySignalFile
         [System.Windows.Forms.MessageBox]::Show(
-            "Administrator privileges are required to install printer drivers.`r`n`r`nPlease close this message and double-click 'Double_Click_To_Install_Printers.cmd' on the CD.",
+            "Administrator privileges are required to install printer drivers.`r`n`r`nPlease close this message and double-click 'Double_Click_To_Install_Printers.cmd' on the DVD.",
             'CITS Printer Setup - Administrator Required',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning
@@ -455,10 +1150,11 @@ try {
     }
 
     $configPath = Join-Path $Script:ScriptRoot 'printers.json'
-    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+    if (-not [System.IO.File]::Exists($configPath)) {
         Write-SetupLog -Message "Configuration file missing: $configPath" -Level 'ERROR'
+        Clear-ReadySignalFile
         [System.Windows.Forms.MessageBox]::Show(
-            "Required setup file 'printers.json' was not found on this CD.`r`nPlease contact CITS for assistance.",
+            "Required setup file 'printers.json' was not found on this DVD.`r`nPlease contact CITS for assistance.",
             'CITS Printer Setup - Missing Files',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error
@@ -476,8 +1172,9 @@ try {
 
     if ($Printers.Count -eq 0) {
         Write-SetupLog -Message 'No printers are defined in printers.json.' -Level 'ERROR'
+        Clear-ReadySignalFile
         [System.Windows.Forms.MessageBox]::Show(
-            "No printers are listed in this CD's configuration. Please contact CITS.",
+            "No printers are listed in this DVD's configuration. Please contact CITS.",
             'CITS Printer Setup - No Printers Configured',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning
@@ -513,7 +1210,7 @@ try {
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
     $form.MaximizeBox = $false
-    $form.ClientSize = New-Object System.Drawing.Size(880, $Script:CollapsedClientHeight)
+    $form.ClientSize = New-Object System.Drawing.Size(960, $Script:CollapsedClientHeight)
 
     $printerIconBmp = New-PrinterIconBitmap -Size 32
     $printerFormIcon = [System.Drawing.Icon]::FromHandle($printerIconBmp.GetHicon())
@@ -538,7 +1235,7 @@ try {
     # Header Banner
     $pnlHeader = New-Object System.Windows.Forms.Panel
     $pnlHeader.Location = New-Object System.Drawing.Point(0, 0)
-    $pnlHeader.Size = New-Object System.Drawing.Size(880, 96)
+    $pnlHeader.Size = New-Object System.Drawing.Size(960, 96)
     $pnlHeader.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
     $pnlHeader.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
     $pnlHeader.Add_Paint({
@@ -579,9 +1276,9 @@ try {
         $titleLeft = 22
     }
 
-    $titleMaxWidth = 788 - $titleLeft
+    $titleMaxWidth = 868 - $titleLeft
     $picHeaderPrinter = New-Object System.Windows.Forms.PictureBox
-    $picHeaderPrinter.Location = New-Object System.Drawing.Point(802, 20)
+    $picHeaderPrinter.Location = New-Object System.Drawing.Point(882, 20)
     $picHeaderPrinter.Size = New-Object System.Drawing.Size(56, 56)
     $picHeaderPrinter.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::Zoom
     $picHeaderPrinter.BackColor = [System.Drawing.Color]::Transparent
@@ -611,7 +1308,7 @@ try {
     # Instruction Line
     $lblInstruction = New-Object System.Windows.Forms.Label
     $lblInstruction.Location = New-Object System.Drawing.Point(22, 110)
-    $lblInstruction.Size = New-Object System.Drawing.Size(836, 26)
+    $lblInstruction.Size = New-Object System.Drawing.Size(916, 26)
     $lblInstruction.Text = "Click 'Install' next to the printer you want to set up on this computer."
     $lblInstruction.Font = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
     $lblInstruction.ForeColor = [System.Drawing.Color]::FromArgb(45, 52, 62)
@@ -620,46 +1317,94 @@ try {
     # Scrollable Printer Cards Container
     $pnlPrinterList = New-Object System.Windows.Forms.Panel
     $pnlPrinterList.Location = New-Object System.Drawing.Point(22, 144)
-    $pnlPrinterList.Size = New-Object System.Drawing.Size(836, 304)
+    $pnlPrinterList.Size = New-Object System.Drawing.Size(916, 304)
     $pnlPrinterList.BackColor = [System.Drawing.Color]::FromArgb(245, 247, 250)
     $pnlPrinterList.AutoScroll = $true
     $pnlPrinterList.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
     $form.Controls.Add($pnlPrinterList)
 
     $Script:PrinterRows = New-Object System.Collections.Generic.List[PSCustomObject]
-    $cardWidth = 812
+    $cardWidth = 892
     if ($Printers.Count -gt 3) {
-        $cardWidth = 794
+        $cardWidth = 874
     }
 
     function Refresh-AllPrinterRows {
         $activeDefault = Get-ActiveDefaultPrinterName
+        $snapshot = Get-InstalledPrintersSnapshot
         foreach ($row in $Script:PrinterRows) {
             $pName = [string]$row.Config.displayName
-            $st = Get-PrinterInstallStatus -PrinterConfig $row.Config -ActiveDefaultName $activeDefault
+            $st = Get-PrinterInstallStatus -PrinterConfig $row.Config -ActiveDefaultName $activeDefault -Snapshot $snapshot
             $row.CurrentStatus = $st.Status
+            $row.EffectiveQueueName = $st.EffectiveQueueName
 
             Apply-StatusBadgeStyle -BadgeLabel $row.StatusBadge -StatusText $st.Status
             $toolTip.SetToolTip($row.StatusBadge, $st.Detail)
 
+            $paperLabel = 'A4'
+            if ($row.Config.PSObject.Properties['paperSize'] -and -not [string]::IsNullOrWhiteSpace([string]$row.Config.paperSize)) {
+                $paperLabel = ([string]$row.Config.paperSize).Trim()
+            }
+            if ($st.Status -in @('Installed', 'Installed (Default)', 'Needs Repair') -and
+                -not [string]::IsNullOrWhiteSpace($st.EffectiveQueueName)) {
+                $livePaper = Get-PrinterDefaultPaperSize -PrinterName $st.EffectiveQueueName
+                if (-not [string]::IsNullOrWhiteSpace($livePaper)) {
+                    $paperLabel = $livePaper
+                }
+            }
+            $row.IpLabel.Text = "IP: $($row.Config.ipAddress)  |  Paper: $paperLabel"
+            $toolTip.SetToolTip($row.IpLabel, "IP: $($row.Config.ipAddress) | Default Paper Size: $paperLabel")
+
+            $cw = $row.Card.Width
             switch ($st.Status) {
                 'Installed (Default)' {
+                    $row.StatusBadge.Location = New-Object System.Drawing.Point(($cw - 504), 30)
+                    $row.StatusBadge.Size = New-Object System.Drawing.Size(160, 36)
+
+                    $row.MakeDefaultButton.Location = New-Object System.Drawing.Point(($cw - 336), 30)
+                    $row.MakeDefaultButton.Size = New-Object System.Drawing.Size(132, 36)
                     $row.MakeDefaultButton.Text = 'Default Printer'
                     $row.MakeDefaultButton.Enabled = (-not $Script:IsInstalling)
                     Apply-MakeDefaultButtonStyle -Button $row.MakeDefaultButton -Mode 'Active'
+
+                    $row.TestPageButton.Location = New-Object System.Drawing.Point(($cw - 196), 30)
+                    $row.TestPageButton.Size = New-Object System.Drawing.Size(92, 36)
+                    $row.TestPageButton.Visible = $true
+                    $row.TestPageButton.Enabled = (-not $Script:IsInstalling)
+
+                    $row.InstallButton.Location = New-Object System.Drawing.Point(($cw - 96), 30)
+                    $row.InstallButton.Size = New-Object System.Drawing.Size(84, 36)
                     $row.InstallButton.Text = 'Repair'
                     $row.InstallButton.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
                     $row.InstallButton.Enabled = (-not $Script:IsInstalling)
                 }
                 'Installed' {
+                    $row.StatusBadge.Location = New-Object System.Drawing.Point(($cw - 504), 30)
+                    $row.StatusBadge.Size = New-Object System.Drawing.Size(160, 36)
+
+                    $row.MakeDefaultButton.Location = New-Object System.Drawing.Point(($cw - 336), 30)
+                    $row.MakeDefaultButton.Size = New-Object System.Drawing.Size(132, 36)
                     $row.MakeDefaultButton.Text = 'Default Printer'
                     $row.MakeDefaultButton.Enabled = (-not $Script:IsInstalling)
                     Apply-MakeDefaultButtonStyle -Button $row.MakeDefaultButton -Mode 'Neutral'
+
+                    $row.TestPageButton.Location = New-Object System.Drawing.Point(($cw - 196), 30)
+                    $row.TestPageButton.Size = New-Object System.Drawing.Size(92, 36)
+                    $row.TestPageButton.Visible = $true
+                    $row.TestPageButton.Enabled = (-not $Script:IsInstalling)
+
+                    $row.InstallButton.Location = New-Object System.Drawing.Point(($cw - 96), 30)
+                    $row.InstallButton.Size = New-Object System.Drawing.Size(84, 36)
                     $row.InstallButton.Text = 'Repair'
                     $row.InstallButton.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
                     $row.InstallButton.Enabled = (-not $Script:IsInstalling)
                 }
                 'Needs Repair' {
+                    $row.StatusBadge.Location = New-Object System.Drawing.Point(($cw - 430), 30)
+                    $row.StatusBadge.Size = New-Object System.Drawing.Size(164, 36)
+
+                    $row.MakeDefaultButton.Location = New-Object System.Drawing.Point(($cw - 256), 30)
+                    $row.MakeDefaultButton.Size = New-Object System.Drawing.Size(136, 36)
                     $row.MakeDefaultButton.Text = 'Default Printer'
                     if (-not [string]::IsNullOrWhiteSpace($Script:PendingDefaultPrinterName) -and
                         $Script:PendingDefaultPrinterName.Equals($pName, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -669,11 +1414,22 @@ try {
                         Apply-MakeDefaultButtonStyle -Button $row.MakeDefaultButton -Mode 'Neutral'
                     }
                     $row.MakeDefaultButton.Enabled = (-not $Script:IsInstalling)
+
+                    $row.TestPageButton.Visible = $false
+                    $row.TestPageButton.Enabled = $false
+
+                    $row.InstallButton.Location = New-Object System.Drawing.Point(($cw - 112), 30)
+                    $row.InstallButton.Size = New-Object System.Drawing.Size(100, 36)
                     $row.InstallButton.Text = 'Repair'
                     $row.InstallButton.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
                     $row.InstallButton.Enabled = (-not $Script:IsInstalling)
                 }
                 default {
+                    $row.StatusBadge.Location = New-Object System.Drawing.Point(($cw - 430), 30)
+                    $row.StatusBadge.Size = New-Object System.Drawing.Size(164, 36)
+
+                    $row.MakeDefaultButton.Location = New-Object System.Drawing.Point(($cw - 256), 30)
+                    $row.MakeDefaultButton.Size = New-Object System.Drawing.Size(136, 36)
                     $row.MakeDefaultButton.Text = 'Default Printer'
                     if (-not [string]::IsNullOrWhiteSpace($Script:PendingDefaultPrinterName) -and
                         $Script:PendingDefaultPrinterName.Equals($pName, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -683,6 +1439,12 @@ try {
                         Apply-MakeDefaultButtonStyle -Button $row.MakeDefaultButton -Mode 'Neutral'
                     }
                     $row.MakeDefaultButton.Enabled = (-not $Script:IsInstalling)
+
+                    $row.TestPageButton.Visible = $false
+                    $row.TestPageButton.Enabled = $false
+
+                    $row.InstallButton.Location = New-Object System.Drawing.Point(($cw - 112), 30)
+                    $row.InstallButton.Size = New-Object System.Drawing.Size(100, 36)
                     $row.InstallButton.Text = 'Install'
                     $row.InstallButton.BackColor = [System.Drawing.Color]::FromArgb(13, 110, 253)
                     $row.InstallButton.Enabled = (-not $Script:IsInstalling)
@@ -718,7 +1480,7 @@ try {
 
         $lblName = New-Object System.Windows.Forms.Label
         $lblName.Location = New-Object System.Drawing.Point(64, 10)
-        $lblName.Size = New-Object System.Drawing.Size(($cardWidth - 504), 28)
+        $lblName.Size = New-Object System.Drawing.Size(($cardWidth - 576), 28)
         $lblName.Text = [string]$printer.displayName
         $lblName.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
         $lblName.ForeColor = [System.Drawing.Color]::FromArgb(20, 24, 30)
@@ -728,7 +1490,7 @@ try {
 
         $lblSub = New-Object System.Windows.Forms.Label
         $lblSub.Location = New-Object System.Drawing.Point(64, 40)
-        $lblSub.Size = New-Object System.Drawing.Size(($cardWidth - 504), 22)
+        $lblSub.Size = New-Object System.Drawing.Size(($cardWidth - 576), 22)
         $lblSub.Text = [string]$printer.modelLabel
         $lblSub.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
         $lblSub.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 112)
@@ -738,8 +1500,8 @@ try {
 
         $lblIp = New-Object System.Windows.Forms.Label
         $lblIp.Location = New-Object System.Drawing.Point(64, 64)
-        $lblIp.Size = New-Object System.Drawing.Size(155, 22)
-        $lblIp.Text = "IP: $($printer.ipAddress)"
+        $lblIp.Size = New-Object System.Drawing.Size(212, 22)
+        $lblIp.Text = "IP: $($printer.ipAddress)  |  Paper: A4"
         $lblIp.Font = New-Object System.Drawing.Font('Segoe UI', 9)
         $lblIp.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 112)
         $lblIp.BackColor = [System.Drawing.Color]::Transparent
@@ -747,8 +1509,8 @@ try {
         $card.Controls.Add($lblIp)
 
         $lblOnline = New-Object System.Windows.Forms.Label
-        $lblOnline.Location = New-Object System.Drawing.Point(224, 63)
-        $lblOnline.Size = New-Object System.Drawing.Size(106, 24)
+        $lblOnline.Location = New-Object System.Drawing.Point(280, 63)
+        $lblOnline.Size = New-Object System.Drawing.Size(86, 24)
         $lblOnline.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
         $lblOnline.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
         $lblOnline.BackColor = [System.Drawing.Color]::Transparent
@@ -760,6 +1522,9 @@ try {
         $lblStatus = New-Object System.Windows.Forms.Label
         $lblStatus.Location = New-Object System.Drawing.Point(($cardWidth - 430), 30)
         $lblStatus.Size = New-Object System.Drawing.Size(164, 36)
+        $lblStatus.Text = 'Checking...'
+        $lblStatus.BackColor = [System.Drawing.Color]::FromArgb(241, 243, 245)
+        $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(88, 96, 104)
         $lblStatus.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
         $lblStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
         $card.Controls.Add($lblStatus)
@@ -790,6 +1555,20 @@ try {
         })
         $card.Controls.Add($btnMakeDefault)
 
+        $btnTestPage = New-Object System.Windows.Forms.Button
+        $btnTestPage.Location = New-Object System.Drawing.Point(($cardWidth - 196), 30)
+        $btnTestPage.Size = New-Object System.Drawing.Size(92, 36)
+        $btnTestPage.Text = 'Test Page'
+        $btnTestPage.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+        $btnTestPage.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 250)
+        $btnTestPage.ForeColor = [System.Drawing.Color]::FromArgb(33, 37, 41)
+        $btnTestPage.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+        $btnTestPage.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(196, 202, 210)
+        $btnTestPage.FlatAppearance.BorderSize = 1
+        $btnTestPage.Cursor = [System.Windows.Forms.Cursors]::Hand
+        $btnTestPage.Visible = $false
+        $card.Controls.Add($btnTestPage)
+
         $btnCardInstall = New-Object System.Windows.Forms.Button
         $btnCardInstall.Location = New-Object System.Drawing.Point(($cardWidth - 112), 30)
         $btnCardInstall.Size = New-Object System.Drawing.Size(100, 36)
@@ -803,18 +1582,22 @@ try {
         $card.Controls.Add($btnCardInstall)
 
         $rowObj = [PSCustomObject]@{
-            Config            = $printer
-            Card              = $card
-            StatusBadge       = $lblStatus
-            OnlineLabel       = $lblOnline
-            MakeDefaultButton = $btnMakeDefault
-            InstallButton     = $btnCardInstall
-            CurrentStatus     = 'Not Installed'
+            Config             = $printer
+            Card               = $card
+            StatusBadge        = $lblStatus
+            IpLabel            = $lblIp
+            OnlineLabel        = $lblOnline
+            MakeDefaultButton  = $btnMakeDefault
+            TestPageButton     = $btnTestPage
+            InstallButton      = $btnCardInstall
+            CurrentStatus      = 'Not Installed'
+            EffectiveQueueName = ''
         }
 
         $card.Tag = $rowObj
         $lblOnline.Tag = $rowObj
         $btnMakeDefault.Tag = $rowObj
+        $btnTestPage.Tag = $rowObj
         $btnCardInstall.Tag = $rowObj
 
         $lblOnline.Add_Click({
@@ -828,6 +1611,12 @@ try {
             $r = $sender.Tag
             if ($null -eq $r) { return }
             $pName = [string]$r.Config.displayName
+            $targetQueue = if (-not [string]::IsNullOrWhiteSpace([string]$r.EffectiveQueueName)) {
+                [string]$r.EffectiveQueueName
+            }
+            else {
+                $pName
+            }
 
             if ($r.CurrentStatus -eq 'Installed (Default)') {
                 try {
@@ -837,10 +1626,10 @@ try {
                     Refresh-AllPrinterRows
                     $pnlStatus.BackColor = [System.Drawing.Color]::FromArgb(245, 247, 250)
                     $lblProgressStatus.ForeColor = [System.Drawing.Color]::FromArgb(40, 48, 58)
-                    $lblProgressStatus.Text = "$pName is no longer set as your default printer."
+                    $lblProgressStatus.Text = "$targetQueue is no longer set as your default printer."
                 }
                 catch {
-                    Write-SetupLog -Message "Failed to clear default printer '$pName': $($_.Exception.Message)" -Level 'ERROR'
+                    Write-SetupLog -Message "Failed to clear default printer '$targetQueue': $($_.Exception.Message)" -Level 'ERROR'
                     [System.Windows.Forms.MessageBox]::Show(
                         "Could not clear default printer setting:`r`n$($_.Exception.Message)",
                         'Default Printer Error',
@@ -856,16 +1645,16 @@ try {
                 try {
                     [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
                     $Script:PendingDefaultPrinterName = $null
-                    Set-LegacyDefaultPrinter -PrinterName $pName
+                    Set-LegacyDefaultPrinter -PrinterName $targetQueue
                     Refresh-AllPrinterRows
                     $pnlStatus.BackColor = [System.Drawing.Color]::FromArgb(228, 246, 234)
                     $lblProgressStatus.ForeColor = [System.Drawing.Color]::FromArgb(21, 115, 71)
-                    $lblProgressStatus.Text = "$pName is now set as your default printer."
+                    $lblProgressStatus.Text = "$targetQueue is now set as your default printer."
                 }
                 catch {
-                    Write-SetupLog -Message "Failed to set '$pName' as default: $($_.Exception.Message)" -Level 'ERROR'
+                    Write-SetupLog -Message "Failed to set '$targetQueue' as default: $($_.Exception.Message)" -Level 'ERROR'
                     [System.Windows.Forms.MessageBox]::Show(
-                        "Could not set '$pName' as your default printer:`r`n$($_.Exception.Message)",
+                        "Could not set '$targetQueue' as your default printer:`r`n$($_.Exception.Message)",
                         'Default Printer Error',
                         [System.Windows.Forms.MessageBoxButtons]::OK,
                         [System.Windows.Forms.MessageBoxIcon]::Error
@@ -887,6 +1676,60 @@ try {
             }
         })
 
+        # Per-card Test Page button handler
+        $btnTestPage.Add_Click({
+            param($sender, $e)
+            if ($Script:IsInstalling) { return }
+            $r = $sender.Tag
+            if ($null -eq $r) { return }
+            $targetQueue = if (-not [string]::IsNullOrWhiteSpace([string]$r.EffectiveQueueName)) {
+                [string]$r.EffectiveQueueName
+            }
+            else {
+                [string]$r.Config.displayName
+            }
+            $targetIp = ([string]$r.Config.ipAddress).Trim()
+            $targetPort = Get-PrinterPortNumber -PrinterConfig $r.Config
+
+            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+            $r.TestPageButton.Enabled = $false
+            try {
+                $tpRes = Invoke-PrinterTestPage -PrinterName $targetQueue -IpAddress $targetIp -PortNumber $targetPort
+                if (-not $tpRes.Success -and $tpRes.Offline) {
+                    $ans = [System.Windows.Forms.MessageBox]::Show(
+                        "$($tpRes.Message)`r`n`r`nPlease check that the printer is powered on and connected. Send the test page anyway?",
+                        'Printer Appears Offline',
+                        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                        [System.Windows.Forms.MessageBoxIcon]::Warning
+                    )
+                    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                        $tpRes = Invoke-PrinterTestPage -PrinterName $targetQueue -SkipReachabilityCheck
+                    }
+                    else {
+                        return
+                    }
+                }
+
+                if ($tpRes.Success) {
+                    $pnlStatus.BackColor = [System.Drawing.Color]::FromArgb(228, 246, 234)
+                    $lblProgressStatus.ForeColor = [System.Drawing.Color]::FromArgb(21, 115, 71)
+                    $lblProgressStatus.Text = "Test page sent to $targetQueue. Check the printer tray."
+                }
+                else {
+                    [System.Windows.Forms.MessageBox]::Show(
+                        "Could not send test page to '$targetQueue':`r`n$($tpRes.Message)",
+                        'Test Page Error',
+                        [System.Windows.Forms.MessageBoxButtons]::OK,
+                        [System.Windows.Forms.MessageBoxIcon]::Error
+                    ) | Out-Null
+                }
+            }
+            finally {
+                $r.TestPageButton.Enabled = (-not $Script:IsInstalling)
+                [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+            }
+        })
+
         # Per-card Install button handler
         $btnCardInstall.Add_Click({
             param($sender, $e)
@@ -901,8 +1744,6 @@ try {
         $Script:PrinterRows.Add($rowObj)
         $yCursor += 106
     }
-
-    Refresh-AllPrinterRows
 
     function Refresh-AllPrintersOnlineStatus {
         if ($Script:IsCheckingOnlineStatus -or $form.IsDisposed) {
@@ -920,18 +1761,20 @@ try {
 
             foreach ($row in $Script:PrinterRows) {
                 $ip = ([string]$row.Config.ipAddress).Trim()
-                if (-not [string]::IsNullOrWhiteSpace($ip) -and -not $ipStatusMap.ContainsKey($ip)) {
-                    $ipStatusMap[$ip] = $false
+                $portNum = Get-PrinterPortNumber -PrinterConfig $row.Config
+                $probeKey = "$ip`:$portNum"
+                if (-not [string]::IsNullOrWhiteSpace($ip) -and -not $ipStatusMap.ContainsKey($probeKey)) {
+                    $ipStatusMap[$probeKey] = $false
                     $client = New-Object System.Net.Sockets.TcpClient
                     $async = $null
                     try {
-                        $async = $client.BeginConnect($ip, 9100, $null, $null)
+                        $async = $client.BeginConnect($ip, $portNum, $null, $null)
                     }
                     catch {
                         $async = $null
                     }
                     $probes.Add([PSCustomObject]@{
-                        IP     = $ip
+                        Key    = $probeKey
                         Client = $client
                         Async  = $async
                     })
@@ -968,12 +1811,14 @@ try {
                     try { $probe.Client.Close() } catch {}
                     try { $probe.Client.Dispose() } catch {}
                 }
-                $ipStatusMap[$probe.IP] = $isUp
+                $ipStatusMap[$probe.Key] = $isUp
             }
 
             foreach ($row in $Script:PrinterRows) {
                 $ip = ([string]$row.Config.ipAddress).Trim()
-                $online = ($ipStatusMap.ContainsKey($ip) -and $ipStatusMap[$ip])
+                $portNum = Get-PrinterPortNumber -PrinterConfig $row.Config
+                $probeKey = "$ip`:$portNum"
+                $online = ($ipStatusMap.ContainsKey($probeKey) -and $ipStatusMap[$probeKey])
                 $stateName = if ($online) { 'Online' } else { 'Offline' }
                 Apply-OnlineStatusStyle -Label $row.OnlineLabel -State $stateName
                 Write-SetupLog -Message "Printer status [$($row.Config.displayName)]: $stateName"
@@ -985,13 +1830,40 @@ try {
     }
 
     $form.Add_Shown({
+        [System.Windows.Forms.Application]::DoEvents()
+        Clear-ReadySignalFile
+
+        Refresh-AllPrinterRows
+
+        $hasExistingDefault = $false
+        foreach ($row in $Script:PrinterRows) {
+            if ($row.CurrentStatus -eq 'Installed (Default)') {
+                $hasExistingDefault = $true
+                break
+            }
+        }
+        if (-not $hasExistingDefault -and $Script:PrinterRows.Count -gt 0) {
+            $firstRow = $Script:PrinterRows[0]
+            if ($firstRow.CurrentStatus -in @('Not Installed', 'Needs Repair')) {
+                $Script:PendingDefaultPrinterName = [string]$firstRow.Config.displayName
+                Apply-MakeDefaultButtonStyle -Button $firstRow.MakeDefaultButton -Mode 'Pending'
+            }
+        }
+
         Refresh-AllPrintersOnlineStatus
+
+        if (-not $form.IsDisposed) {
+            $progressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+            $progressBar.Value = 0
+            $lblProgressStatus.ForeColor = [System.Drawing.Color]::FromArgb(40, 48, 58)
+            $lblProgressStatus.Text = "Ready. Click 'Install' on a printer above to begin."
+        }
     })
 
     # Status Banner & Progress Bar
     $pnlStatus = New-Object System.Windows.Forms.Panel
     $pnlStatus.Location = New-Object System.Drawing.Point(22, 460)
-    $pnlStatus.Size = New-Object System.Drawing.Size(836, 90)
+    $pnlStatus.Size = New-Object System.Drawing.Size(916, 90)
     $pnlStatus.BackColor = [System.Drawing.Color]::FromArgb(245, 247, 250)
     $pnlStatus.Add_Paint({
         param($s, $e)
@@ -1007,33 +1879,48 @@ try {
 
     $lblProgressStatus = New-Object System.Windows.Forms.Label
     $lblProgressStatus.Location = New-Object System.Drawing.Point(16, 10)
-    $lblProgressStatus.Size = New-Object System.Drawing.Size(804, 44)
-    $lblProgressStatus.Text = "Ready. Click 'Install' on a printer above to begin."
+    $lblProgressStatus.Size = New-Object System.Drawing.Size(884, 44)
+    $lblProgressStatus.Text = 'Checking installed printers and network status, please wait...'
     $lblProgressStatus.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
     $lblProgressStatus.ForeColor = [System.Drawing.Color]::FromArgb(40, 48, 58)
     $pnlStatus.Controls.Add($lblProgressStatus)
 
     $progressBar = New-Object System.Windows.Forms.ProgressBar
     $progressBar.Location = New-Object System.Drawing.Point(16, 60)
-    $progressBar.Size = New-Object System.Drawing.Size(804, 16)
+    $progressBar.Size = New-Object System.Drawing.Size(884, 16)
     $progressBar.Minimum = 0
     $progressBar.Maximum = 100
     $progressBar.Value = 0
-    $progressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+    $progressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
+    $progressBar.MarqueeAnimationSpeed = 30
     $pnlStatus.Controls.Add($progressBar)
 
     # Bottom Bar
     $lnkTechnicianLog = New-Object System.Windows.Forms.LinkLabel
     $lnkTechnicianLog.Location = New-Object System.Drawing.Point(22, 574)
-    $lnkTechnicianLog.Size = New-Object System.Drawing.Size(160, 24)
+    $lnkTechnicianLog.Size = New-Object System.Drawing.Size(145, 24)
     $lnkTechnicianLog.Text = 'Technician Log'
     $lnkTechnicianLog.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
     $lnkTechnicianLog.LinkColor = [System.Drawing.Color]::FromArgb(95, 102, 112)
     $lnkTechnicianLog.ActiveLinkColor = [System.Drawing.Color]::FromArgb(13, 110, 253)
     $form.Controls.Add($lnkTechnicianLog)
 
+    $lnkThisPcPrinters = New-Object System.Windows.Forms.LinkLabel
+    $lnkThisPcPrinters.Location = New-Object System.Drawing.Point(174, 574)
+    $lnkThisPcPrinters.Size = New-Object System.Drawing.Size(150, 24)
+    $lnkThisPcPrinters.Text = "This PC's Printers"
+    $lnkThisPcPrinters.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+    $lnkThisPcPrinters.LinkColor = [System.Drawing.Color]::FromArgb(95, 102, 112)
+    $lnkThisPcPrinters.ActiveLinkColor = [System.Drawing.Color]::FromArgb(13, 110, 253)
+    $lnkThisPcPrinters.Add_LinkClicked({
+        if ($Script:IsInstalling) { return }
+        Show-InstalledPrintersDialog -OwnerForm $form
+        Refresh-AllPrinterRows
+    })
+    $form.Controls.Add($lnkThisPcPrinters)
+
     $btnClose = New-Object System.Windows.Forms.Button
-    $btnClose.Location = New-Object System.Drawing.Point(748, 564)
+    $btnClose.Location = New-Object System.Drawing.Point(828, 564)
     $btnClose.Size = New-Object System.Drawing.Size(110, 42)
     $btnClose.Text = 'Close'
     $btnClose.Font = New-Object System.Drawing.Font('Segoe UI', 11)
@@ -1044,13 +1931,13 @@ try {
     # Collapsible Technician Log Panel
     $pnlDetails = New-Object System.Windows.Forms.Panel
     $pnlDetails.Location = New-Object System.Drawing.Point(22, 624)
-    $pnlDetails.Size = New-Object System.Drawing.Size(836, 192)
+    $pnlDetails.Size = New-Object System.Drawing.Size(916, 192)
     $pnlDetails.Visible = $false
     $form.Controls.Add($pnlDetails)
 
     $lblLogTitle = New-Object System.Windows.Forms.Label
     $lblLogTitle.Location = New-Object System.Drawing.Point(0, 4)
-    $lblLogTitle.Size = New-Object System.Drawing.Size(660, 22)
+    $lblLogTitle.Size = New-Object System.Drawing.Size(740, 22)
     $lblLogTitle.Text = "Technician Log (Saved to $Script:LogFilePath)"
     $lblLogTitle.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
     $lblLogTitle.ForeColor = [System.Drawing.Color]::FromArgb(80, 88, 98)
@@ -1058,7 +1945,7 @@ try {
     $pnlDetails.Controls.Add($lblLogTitle)
 
     $btnCopyLog = New-Object System.Windows.Forms.Button
-    $btnCopyLog.Location = New-Object System.Drawing.Point(716, 0)
+    $btnCopyLog.Location = New-Object System.Drawing.Point(796, 0)
     $btnCopyLog.Size = New-Object System.Drawing.Size(120, 28)
     $btnCopyLog.Text = 'Copy Log'
     $btnCopyLog.Font = New-Object System.Drawing.Font('Segoe UI', 9)
@@ -1067,7 +1954,7 @@ try {
 
     $txtLog = New-Object System.Windows.Forms.TextBox
     $txtLog.Location = New-Object System.Drawing.Point(0, 34)
-    $txtLog.Size = New-Object System.Drawing.Size(836, 156)
+    $txtLog.Size = New-Object System.Drawing.Size(916, 156)
     $txtLog.Multiline = $true
     $txtLog.ReadOnly = $true
     $txtLog.ScrollBars = [System.Windows.Forms.ScrollBars]::Both
@@ -1134,9 +2021,11 @@ try {
         param([bool]$Enabled)
 
         $btnClose.Enabled = $Enabled
+        $lnkThisPcPrinters.Enabled = $Enabled
         foreach ($row in $Script:PrinterRows) {
             if (-not $Enabled) {
                 $row.MakeDefaultButton.Enabled = $false
+                $row.TestPageButton.Enabled = $false
                 $row.InstallButton.Enabled = $false
             }
         }
@@ -1145,18 +2034,22 @@ try {
         }
     }
 
-    # ---------------------------------------------------------------------
-    # Installation Engine (Single Printer)
-    # ---------------------------------------------------------------------
-    function Invoke-InstallSinglePrinter {
-        param(
-            [Parameter(Mandatory = $true)]
-            $Row
-        )
+    function Ensure-PrintSpoolerRunning {
+        $lblProgressStatus.Text = 'Checking Windows Print Spooler service...'
+        [System.Windows.Forms.Application]::DoEvents()
 
-        if ($Script:IsInstalling) { return }
+        $spooler = Get-Service -Name 'Spooler' -ErrorAction Stop
+        if ($spooler.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+            Write-SetupLog -Message "Print Spooler service is '$($spooler.Status)'. Starting Spooler..."
+            $lblProgressStatus.Text = 'Starting Windows Print Spooler service...'
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Service -Name 'Spooler' -ErrorAction Stop
+            $spooler.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(15))
+        }
+        Write-SetupLog -Message 'Print Spooler service is Running.'
+    }
 
-        # Wired Ethernet check (warning prompt, not hard block)
+    function Confirm-WiredEthernetOrProceed {
         if (-not (Test-WiredEthernetConnected)) {
             $lanAnswer = [System.Windows.Forms.MessageBox]::Show(
                 "No active wired Ethernet (LAN) connection was detected on this computer. Department printers normally require a wired LAN cable to print.`r`n`r`nDo you still want to proceed with the installation anyway?",
@@ -1166,10 +2059,189 @@ try {
             )
             if ($lanAnswer -ne [System.Windows.Forms.DialogResult]::Yes) {
                 Write-SetupLog -Message 'User cancelled installation after wired Ethernet warning.'
-                return
+                return $false
             }
             Write-SetupLog -Message 'User chose to proceed without an active wired Ethernet connection.' -Level 'WARN'
         }
+        return $true
+    }
+
+    # ---------------------------------------------------------------------
+    # Installation Engine (Single Printer)
+    # ---------------------------------------------------------------------
+    function Install-PrinterCore {
+        param(
+            [Parameter(Mandatory = $true)]
+            $PrinterConfig
+        )
+
+        $p = $PrinterConfig
+        $pName = [string]$p.displayName
+        $pIp = ([string]$p.ipAddress).Trim()
+        $pPortNum = Get-PrinterPortNumber -PrinterConfig $p
+        $pDriver = [string]$p.driverName
+        $isBuiltIn = Test-IsBuiltInDriverConfig -PrinterConfig $p
+        $a4Applied = $true
+
+        Write-SetupLog -Message '------------------------------------------------------------'
+        Write-SetupLog -Message "Installing: $pName ($($p.modelLabel), IP: ${pIp}:${pPortNum})"
+
+        if ($isBuiltIn) {
+            Write-SetupLog -Message "Using built-in Windows driver '$pDriver' (skipping pnputil.exe)."
+            $lblProgressStatus.Text = "Step 1 of 4: Using built-in Windows driver for $pName..."
+            $progressBar.Value = 20
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        else {
+            $infRelative = ([string]$p.infRelativePath).TrimStart('\', '/')
+            $infFullPath = Join-Path $Script:ScriptRoot $infRelative
+            if (-not [System.IO.File]::Exists($infFullPath)) {
+                throw "Driver INF file not found: $infFullPath"
+            }
+
+            $lblProgressStatus.Text = "Step 1 of 4: Staging driver files for $pName..."
+            $progressBar.Value = 20
+            [System.Windows.Forms.Application]::DoEvents()
+
+            Invoke-StageDriverWithPnpUtil -InfFullPath $infFullPath
+        }
+
+        # Register printer driver (retry once if Spooler needs a moment after pnputil indexing)
+        $lblProgressStatus.Text = "Step 2 of 4: Registering driver for $pName..."
+        $progressBar.Value = 42
+        [System.Windows.Forms.Application]::DoEvents()
+        Write-SetupLog -Message "Registering printer driver '$pDriver'..."
+        try {
+            Add-PrinterDriver -Name $pDriver -ErrorAction Stop
+        }
+        catch {
+            Write-SetupLog -Message "First Add-PrinterDriver attempt for '$pDriver' failed ($($_.Exception.Message)); retrying once after 1.5s..." -Level 'WARN'
+            for ($w = 0; $w -lt 15; $w++) {
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 100
+            }
+            Add-PrinterDriver -Name $pDriver -ErrorAction Stop
+        }
+
+        # Configure Static TCP/IP Port (SNMP disabled by omission)
+        $portName = if ($pPortNum -eq 9100) { "IP_$pIp" } else { "IP_${pIp}_$pPortNum" }
+        $lblProgressStatus.Text = "Step 3 of 4: Configuring network port for $pName..."
+        $progressBar.Value = 62
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $existingPort = $null
+        try {
+            $existingPort = Get-PrinterPort -Name $portName -ErrorAction SilentlyContinue
+        }
+        catch {
+            $existingPort = $null
+        }
+        if ($null -eq $existingPort) {
+            Write-SetupLog -Message "Creating TCP/IP port '$portName' -> ${pIp}:${pPortNum} (SNMP disabled by omission)..."
+            Add-PrinterPort -Name $portName -PrinterHostAddress $pIp -PortNumber $pPortNum -ErrorAction Stop
+        }
+        else {
+            Write-SetupLog -Message "Port '$portName' already exists."
+        }
+
+        # Replace/Create queue safely (exact-name isolation + pending-deletion poll)
+        $lblProgressStatus.Text = "Step 4 of 4: Setting up $pName..."
+        $progressBar.Value = 80
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $existingQueue = $null
+        try {
+            $existingQueue = Get-Printer -Name $pName -ErrorAction SilentlyContinue
+        }
+        catch {
+            $existingQueue = $null
+        }
+        if ($null -ne $existingQueue) {
+            Write-SetupLog -Message "Existing queue '$pName' found. Clearing jobs ONLY for '$pName' and removing queue..."
+            try {
+                Get-PrintJob -PrinterName $pName -ErrorAction SilentlyContinue | Remove-PrintJob -ErrorAction SilentlyContinue
+            }
+            catch {
+                # Ignore job cleanup errors before queue removal
+            }
+            Remove-Printer -Name $pName -ErrorAction Stop
+
+            $delSw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($delSw.ElapsedMilliseconds -lt 5000) {
+                $checkQueue = $null
+                try {
+                    $checkQueue = Get-Printer -Name $pName -ErrorAction SilentlyContinue
+                }
+                catch {
+                    $checkQueue = $null
+                }
+                if ($null -eq $checkQueue) {
+                    break
+                }
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 250
+            }
+            $delSw.Stop()
+            $remainingQueue = $null
+            try {
+                $remainingQueue = Get-Printer -Name $pName -ErrorAction SilentlyContinue
+            }
+            catch {
+                $remainingQueue = $null
+            }
+            if ($null -ne $remainingQueue) {
+                Write-SetupLog -Message "Timed out waiting for Spooler to clear '$pName'; attempting Add-Printer anyway." -Level 'WARN'
+            }
+        }
+
+        Write-SetupLog -Message "Adding printer queue '$pName' (Driver='$pDriver', Port='$portName')..."
+        Add-Printer -Name $pName -DriverName $pDriver -PortName $portName -ErrorAction Stop
+
+        # Force A4 paper size as default (truthful reporting)
+        try {
+            Set-PrintConfiguration -PrinterName $pName -PaperSize A4 -ErrorAction Stop
+            Write-SetupLog -Message "Configured default paper size to A4 for '$pName'."
+        }
+        catch {
+            $a4Applied = $false
+            Write-SetupLog -Message "Could not force A4 paper size on '$pName' (driver may use custom forms): $($_.Exception.Message)" -Level 'WARN'
+        }
+
+        # Apply pending default if requested for this printer
+        if (-not [string]::IsNullOrWhiteSpace($Script:PendingDefaultPrinterName) -and
+            $Script:PendingDefaultPrinterName.Equals($pName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            try {
+                Set-LegacyDefaultPrinter -PrinterName $pName
+            }
+            catch {
+                Write-SetupLog -Message "Printer installed, but could not set '$pName' as default: $($_.Exception.Message)" -Level 'WARN'
+            }
+            $Script:PendingDefaultPrinterName = $null
+        }
+
+        # Re-verify
+        $activeDef = Get-ActiveDefaultPrinterName
+        $verified = Get-PrinterInstallStatus -PrinterConfig $p -ActiveDefaultName $activeDef -AllowCimFallback
+        Write-SetupLog -Message "Verification for '$pName': $($verified.Status) - $($verified.Detail)"
+
+        if ($verified.Status -notin @('Installed', 'Installed (Default)')) {
+            throw "Verification returned '$($verified.Status)'."
+        }
+
+        return [PSCustomObject]@{
+            A4Applied = $a4Applied
+            Status    = $verified.Status
+        }
+    }
+
+    function Invoke-InstallSinglePrinter {
+        param(
+            [Parameter(Mandatory = $true)]
+            $Row
+        )
+
+        if ($Script:IsInstalling) { return }
+        if (-not (Confirm-WiredEthernetOrProceed)) { return }
 
         $Script:IsInstalling = $true
         Set-ControlsEnabledDuringInstall -Enabled $false
@@ -1179,129 +2251,23 @@ try {
 
         $p = $Row.Config
         $pName = [string]$p.displayName
-        $pIp = ([string]$p.ipAddress).Trim()
-        $pDriver = [string]$p.driverName
         $a4Applied = $true
         $installSucceeded = $false
 
         try {
-            # Ensure Print Spooler service is running
-            $lblProgressStatus.Text = 'Checking Windows Print Spooler service...'
-            [System.Windows.Forms.Application]::DoEvents()
-
-            $spooler = Get-Service -Name 'Spooler' -ErrorAction Stop
-            if ($spooler.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
-                Write-SetupLog -Message "Print Spooler service is '$($spooler.Status)'. Starting Spooler..."
-                $lblProgressStatus.Text = 'Starting Windows Print Spooler service...'
-                [System.Windows.Forms.Application]::DoEvents()
-                Start-Service -Name 'Spooler' -ErrorAction Stop
-                $spooler.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(15))
-            }
-            Write-SetupLog -Message 'Print Spooler service is Running.'
-
-            Write-SetupLog -Message '------------------------------------------------------------'
-            Write-SetupLog -Message "Installing: $pName ($($p.modelLabel), IP: $pIp)"
-
-            # 1. Verify INF file relative to $PSScriptRoot
-            $infRelative = ([string]$p.infRelativePath).TrimStart('\', '/')
-            $infFullPath = Join-Path $Script:ScriptRoot $infRelative
-            if (-not (Test-Path -LiteralPath $infFullPath -PathType Leaf)) {
-                throw "Driver INF file not found: $infFullPath"
-            }
-
-            # 2. Stage driver with pnputil.exe
-            $lblProgressStatus.Text = "Step 1 of 4: Staging driver files for $pName..."
-            $progressBar.Value = 20
-            [System.Windows.Forms.Application]::DoEvents()
-            Invoke-StageDriverWithPnpUtil -InfFullPath $infFullPath
-
-            # 3. Register printer driver
-            $lblProgressStatus.Text = "Step 2 of 4: Registering driver for $pName..."
-            $progressBar.Value = 42
-            [System.Windows.Forms.Application]::DoEvents()
-            Write-SetupLog -Message "Registering printer driver '$pDriver'..."
-            Add-PrinterDriver -Name $pDriver -ErrorAction Stop
-
-            # 4. Configure Static TCP/IP Port (SNMP disabled by omission)
-            $portName = "IP_$pIp"
-            $lblProgressStatus.Text = "Step 3 of 4: Configuring network port for $pName..."
-            $progressBar.Value = 62
-            [System.Windows.Forms.Application]::DoEvents()
-
-            $existingPort = Get-PrinterPort -Name $portName -ErrorAction SilentlyContinue
-            if ($null -eq $existingPort) {
-                Write-SetupLog -Message "Creating TCP/IP port '$portName' -> ${pIp}:9100 (SNMP disabled by omission)..."
-                Add-PrinterPort -Name $portName -PrinterHostAddress $pIp -PortNumber 9100 -ErrorAction Stop
-            }
-            else {
-                Write-SetupLog -Message "Port '$portName' already exists."
-            }
-
-            # 5. Replace/Create queue safely (exact-name isolation + pending-deletion poll)
-            $lblProgressStatus.Text = "Step 4 of 4: Setting up $pName..."
-            $progressBar.Value = 80
-            [System.Windows.Forms.Application]::DoEvents()
-
-            $existingQueue = Get-Printer -Name $pName -ErrorAction SilentlyContinue
-            if ($null -ne $existingQueue) {
-                Write-SetupLog -Message "Existing queue '$pName' found. Clearing jobs ONLY for '$pName' and removing queue..."
-                Get-PrintJob -PrinterName $pName -ErrorAction SilentlyContinue | Remove-PrintJob -ErrorAction SilentlyContinue
-                Remove-Printer -Name $pName -ErrorAction Stop
-
-                $delSw = [System.Diagnostics.Stopwatch]::StartNew()
-                while ($delSw.ElapsedMilliseconds -lt 5000) {
-                    $checkQueue = Get-Printer -Name $pName -ErrorAction SilentlyContinue
-                    if ($null -eq $checkQueue) {
-                        break
-                    }
-                    [System.Windows.Forms.Application]::DoEvents()
-                    Start-Sleep -Milliseconds 250
-                }
-                $delSw.Stop()
-                if ($null -ne (Get-Printer -Name $pName -ErrorAction SilentlyContinue)) {
-                    Write-SetupLog -Message "Timed out waiting for Spooler to clear '$pName'; attempting Add-Printer anyway." -Level 'WARN'
-                }
-            }
-
-            Write-SetupLog -Message "Adding printer queue '$pName' (Driver='$pDriver', Port='$portName')..."
-            Add-Printer -Name $pName -DriverName $pDriver -PortName $portName -ErrorAction Stop
-
-            # 6. Force A4 paper size as default (truthful reporting)
-            try {
-                Set-PrintConfiguration -PrinterName $pName -PaperSize A4 -ErrorAction Stop
-                Write-SetupLog -Message "Configured default paper size to A4 for '$pName'."
-            }
-            catch {
-                $a4Applied = $false
-                Write-SetupLog -Message "Could not force A4 paper size on '$pName' (driver may use custom forms): $($_.Exception.Message)" -Level 'WARN'
-            }
-
-            # 7. Apply pending default if requested for this printer
-            if (-not [string]::IsNullOrWhiteSpace($Script:PendingDefaultPrinterName) -and
-                $Script:PendingDefaultPrinterName.Equals($pName, [System.StringComparison]::OrdinalIgnoreCase)) {
-                Set-LegacyDefaultPrinter -PrinterName $pName
-                $Script:PendingDefaultPrinterName = $null
-            }
-
-            # 8. Re-verify
-            $activeDef = Get-ActiveDefaultPrinterName
-            $verified = Get-PrinterInstallStatus -PrinterConfig $p -ActiveDefaultName $activeDef
-            Write-SetupLog -Message "Verification for '$pName': $($verified.Status) - $($verified.Detail)"
-
+            Ensure-PrintSpoolerRunning
+            $coreRes = Install-PrinterCore -PrinterConfig $p
+            $a4Applied = [bool]$coreRes.A4Applied
             $progressBar.Value = 100
-            if ($verified.Status -in @('Installed', 'Installed (Default)')) {
-                $installSucceeded = $true
-                $pnlStatus.BackColor = [System.Drawing.Color]::FromArgb(228, 246, 234)
-                $lblProgressStatus.ForeColor = [System.Drawing.Color]::FromArgb(21, 115, 71)
-                if ($a4Applied) {
-                    $lblProgressStatus.Text = "All Done! $pName is ready (A4 paper configured). You can click 'Default Printer' above, install another printer, or click 'Close'."
-                }
-                else {
-                    $lblProgressStatus.Text = "All Done! $pName is ready. You can click 'Default Printer' above, install another printer, or click 'Close'."
-                }
+            $installSucceeded = $true
+
+            $pnlStatus.BackColor = [System.Drawing.Color]::FromArgb(228, 246, 234)
+            $lblProgressStatus.ForeColor = [System.Drawing.Color]::FromArgb(21, 115, 71)
+            if ($a4Applied) {
+                $lblProgressStatus.Text = "All Done! $pName is ready (A4 paper configured). You can click 'Default Printer', 'Test Page', or 'Close'."
             }
             else {
-                throw "Verification returned '$($verified.Status)'."
+                $lblProgressStatus.Text = "All Done! $pName is ready. You can click 'Default Printer', 'Test Page', or 'Close'."
             }
         }
         catch {
@@ -1324,7 +2290,7 @@ try {
                 "$pName is installed and ready."
             }
             $closeAns = [System.Windows.Forms.MessageBox]::Show(
-                "$readyNote`r`n`r`nDo you want to close this window now?`r`n(Click 'No' if you want to install another printer or change the default printer.)",
+                "$readyNote`r`n`r`nDo you want to close this window now?`r`n(Click 'No' if you want to install another printer, print a test page, or change the default printer.)",
                 'Installation Complete',
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Information
@@ -1358,6 +2324,7 @@ try {
 catch {
     $fatalMsg = $_.Exception.Message
     Write-SetupLog -Message "Fatal startup error: $fatalMsg" -Level 'ERROR'
+    Clear-ReadySignalFile
     [System.Windows.Forms.MessageBox]::Show(
         "CITS Printer Setup encountered an unexpected error while starting:`r`n`r`n$fatalMsg`r`n`r`nPlease contact CITS.",
         'CITS Printer Setup - Startup Error',
