@@ -893,7 +893,7 @@ function Show-InstalledPrintersDialog {
     $lblSub = New-Object System.Windows.Forms.Label
     $lblSub.Location = New-Object System.Drawing.Point(16, 14)
     $lblSub.Size = New-Object System.Drawing.Size(712, 22)
-    $lblSub.Text = 'Printers currently installed on this computer. Select a printer to set it as default or print a test page.'
+    $lblSub.Text = 'Printers currently installed on this computer. Select a printer to set as default, test, or delete.'
     $lblSub.ForeColor = [System.Drawing.Color]::FromArgb(80, 88, 98)
     $dlg.Controls.Add($lblSub)
 
@@ -931,6 +931,18 @@ function Show-InstalledPrintersDialog {
     $btnPcTest.Text = 'Test Page'
     $btnPcTest.FlatStyle = [System.Windows.Forms.FlatStyle]::System
     $dlg.Controls.Add($btnPcTest)
+
+    $btnPcDelete = New-Object System.Windows.Forms.Button
+    $btnPcDelete.Location = New-Object System.Drawing.Point(281, 360)
+    $btnPcDelete.Size = New-Object System.Drawing.Size(110, 34)
+    $btnPcDelete.Text = 'Delete'
+    $btnPcDelete.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnPcDelete.BackColor = [System.Drawing.Color]::FromArgb(253, 237, 238)
+    $btnPcDelete.ForeColor = [System.Drawing.Color]::FromArgb(176, 32, 46)
+    $btnPcDelete.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(230, 170, 175)
+    $btnPcDelete.FlatAppearance.BorderSize = 1
+    $btnPcDelete.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $dlg.Controls.Add($btnPcDelete)
 
     $btnPcRefresh = New-Object System.Windows.Forms.Button
     $btnPcRefresh.Location = New-Object System.Drawing.Point(516, 360)
@@ -1118,6 +1130,87 @@ function Show-InstalledPrintersDialog {
             else {
                 [System.Windows.Forms.MessageBox]::Show($dlg, $tpRes.Message, 'Test Page Failed', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
             }
+        }
+        finally {
+            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+        }
+    })
+
+    $btnPcDelete.Add_Click({
+        if ($lv.SelectedItems.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show($dlg, 'Please select a printer first.', 'No Printer Selected', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            return
+        }
+        $info = $lv.SelectedItems[0].Tag
+        $targetName = [string]$info.Name
+
+        $confirm = [System.Windows.Forms.MessageBox]::Show(
+            $dlg,
+            "Are you sure you want to delete '$targetName' from this computer?`r`n`r`nAny pending print jobs for this printer will also be cleared.",
+            'Delete Printer',
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2
+        )
+        if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) {
+            return
+        }
+
+        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+        try {
+            try {
+                Get-PrintJob -PrinterName $targetName -ErrorAction SilentlyContinue | Remove-PrintJob -ErrorAction SilentlyContinue
+            }
+            catch {
+                # Ignore job cleanup errors before printer deletion
+            }
+
+            $deleted = $false
+            $lastErr = ''
+            try {
+                Remove-Printer -Name $targetName -ErrorAction Stop
+                $deleted = $true
+            }
+            catch {
+                $lastErr = $_.Exception.Message
+                Write-SetupLog -Message "Remove-Printer failed for '$targetName' ($lastErr); trying printui.dll fallback." -Level 'WARN'
+            }
+
+            if (-not $deleted) {
+                $rundll = Join-Path $env:SystemRoot 'System32\rundll32.exe'
+                $delFlag = if ($targetName.StartsWith('\\')) { '/dn' } else { '/dl' }
+                $puiArg = "printui.dll,PrintUIEntry $delFlag /n `"$targetName`""
+                $puiProc = Start-Process -FilePath $rundll -ArgumentList $puiArg -Wait -NoNewWindow -PassThru
+                if ($puiProc.ExitCode -eq 0) {
+                    $deleted = $true
+                }
+                else {
+                    $lastErr = "printui.dll exited with code $($puiProc.ExitCode)"
+                }
+            }
+
+            if ($deleted) {
+                Write-SetupLog -Message "Deleted printer '$targetName' from this PC."
+                $swDel = [System.Diagnostics.Stopwatch]::StartNew()
+                while ($swDel.ElapsedMilliseconds -lt 2000) {
+                    $regKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Print\Printers\$targetName"
+                    if (-not [Microsoft.Win32.Registry]::GetValue("HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Print\Printers\$targetName", 'Name', $null)) {
+                        break
+                    }
+                    [System.Windows.Forms.Application]::DoEvents()
+                    Start-Sleep -Milliseconds 150
+                }
+                $swDel.Stop()
+                & $populateList
+            }
+            else {
+                Write-SetupLog -Message "Failed to delete printer '$targetName': $lastErr" -Level 'ERROR'
+                [System.Windows.Forms.MessageBox]::Show($dlg, "Could not delete '$targetName':`r`n$lastErr", 'Delete Printer Error', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            }
+        }
+        catch {
+            Write-SetupLog -Message "Failed to delete printer '$targetName': $($_.Exception.Message)" -Level 'ERROR'
+            [System.Windows.Forms.MessageBox]::Show($dlg, "Could not delete '$targetName':`r`n$($_.Exception.Message)", 'Delete Printer Error', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
         }
         finally {
             [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
