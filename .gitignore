@@ -1,0 +1,9 @@
+# Ignore all generated department DVD folders, .iso images, and driver exports in Admin_Tools/
+Admin_Tools/*
+!Admin_Tools/Build-DepartmentCD.cmd
+!Admin_Tools/Build-DepartmentCD.ps1
+
+# Windows / temporary files
+Thumbs.db
+Desktop.ini
+*.tmp
