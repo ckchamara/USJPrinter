@@ -578,11 +578,11 @@ function Apply-OnlineStatusStyle {
 
     switch ($State) {
         'Online' {
-            $Label.Text = ([char]0x25CF + ' Online')
+            $Label.Text = 'Online'
             $Label.ForeColor = [System.Drawing.Color]::FromArgb(21, 115, 71)
         }
         'Offline' {
-            $Label.Text = ([char]0x25CF + ' Offline')
+            $Label.Text = 'Offline'
             $Label.ForeColor = [System.Drawing.Color]::FromArgb(180, 35, 45)
         }
         default {
@@ -590,6 +590,7 @@ function Apply-OnlineStatusStyle {
             $Label.ForeColor = [System.Drawing.Color]::FromArgb(108, 117, 125)
         }
     }
+    $Label.Invalidate()
 }
 
 function Test-WiredEthernetConnected {
@@ -1445,7 +1446,7 @@ try {
                     $paperLabel = $livePaper
                 }
             }
-            $row.IpLabel.Text = "IP: $($row.Config.ipAddress)  |  Paper: $paperLabel"
+            $row.IpLabel.Text = "IP: $($row.Config.ipAddress) | Paper: $paperLabel"
             $toolTip.SetToolTip($row.IpLabel, "IP: $($row.Config.ipAddress) | Default Paper Size: $paperLabel")
 
             $cw = $row.Card.Width
@@ -1593,8 +1594,8 @@ try {
 
         $lblIp = New-Object System.Windows.Forms.Label
         $lblIp.Location = New-Object System.Drawing.Point(64, 64)
-        $lblIp.Size = New-Object System.Drawing.Size(212, 22)
-        $lblIp.Text = "IP: $($printer.ipAddress)  |  Paper: A4"
+        $lblIp.Size = New-Object System.Drawing.Size(198, 22)
+        $lblIp.Text = "IP: $($printer.ipAddress) | Paper: A4"
         $lblIp.Font = New-Object System.Drawing.Font('Segoe UI', 9)
         $lblIp.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 112)
         $lblIp.BackColor = [System.Drawing.Color]::Transparent
@@ -1602,14 +1603,68 @@ try {
         $card.Controls.Add($lblIp)
 
         $lblOnline = New-Object System.Windows.Forms.Label
-        $lblOnline.Location = New-Object System.Drawing.Point(280, 63)
-        $lblOnline.Size = New-Object System.Drawing.Size(86, 24)
-        $lblOnline.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
-        $lblOnline.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
-        $lblOnline.BackColor = [System.Drawing.Color]::Transparent
+        $lblOnline.Location = New-Object System.Drawing.Point(266, 62)
+        $lblOnline.Size = New-Object System.Drawing.Size(100, 24)
+        $lblOnline.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+        $lblOnline.BackColor = [System.Drawing.Color]::White
         $lblOnline.Cursor = [System.Windows.Forms.Cursors]::Hand
+        $lblOnline.AccessibleDescription = 'normal'
+        $lblOnline.Add_Paint({
+            param($s, $e)
+            $g = $e.Graphics
+            $isHover = ($s.AccessibleDescription -eq 'hover')
+            $bgColor = if ($isHover) { [System.Drawing.Color]::FromArgb(240, 244, 249) } else { [System.Drawing.Color]::White }
+            $bgBrush = New-Object System.Drawing.SolidBrush($bgColor)
+            $borderPen = if ($isHover) { New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(210, 218, 228), 1) } else { $null }
+            $pen = New-Object System.Drawing.Pen($s.ForeColor, 1.7)
+            $iconBrush = New-Object System.Drawing.SolidBrush($s.ForeColor)
+            $prevMode = $g.SmoothingMode
+            try {
+                $g.FillRectangle($bgBrush, $s.ClientRectangle)
+                if ($null -ne $borderPen) {
+                    $g.DrawRectangle($borderPen, 0, 0, ($s.Width - 1), ($s.Height - 1))
+                }
+                $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+                $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+                $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+                [float]$ix = 5.0
+                [float]$iy = [float](($s.Height - 10) / 2.0)
+                $g.DrawArc($pen, $ix, $iy, [float]10.0, [float]10.0, [float]35, [float]290)
+                $arrow = [System.Drawing.PointF[]]@(
+                    (New-Object System.Drawing.PointF(($ix + 10.6), ($iy + 4.2))),
+                    (New-Object System.Drawing.PointF(($ix + 10.4), ($iy + 0.3))),
+                    (New-Object System.Drawing.PointF(($ix + 6.8), ($iy + 3.2)))
+                )
+                $g.FillPolygon($iconBrush, $arrow)
+
+                $textRect = New-Object System.Drawing.Rectangle(20, 0, [Math]::Max(1, ($s.Width - 22)), $s.Height)
+                $flags = [System.Windows.Forms.TextFormatFlags]::Left -bor
+                    [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor
+                    [System.Windows.Forms.TextFormatFlags]::SingleLine -bor
+                    [System.Windows.Forms.TextFormatFlags]::NoPadding -bor
+                    [System.Windows.Forms.TextFormatFlags]::EndEllipsis
+                [System.Windows.Forms.TextRenderer]::DrawText($g, $s.Text, $s.Font, $textRect, $s.ForeColor, $flags)
+            }
+            finally {
+                $g.SmoothingMode = $prevMode
+                $iconBrush.Dispose()
+                $pen.Dispose()
+                if ($null -ne $borderPen) { $borderPen.Dispose() }
+                $bgBrush.Dispose()
+            }
+        })
+        $lblOnline.Add_MouseEnter({
+            param($s, $e)
+            $s.AccessibleDescription = 'hover'
+            $s.Invalidate()
+        })
+        $lblOnline.Add_MouseLeave({
+            param($s, $e)
+            $s.AccessibleDescription = 'normal'
+            $s.Invalidate()
+        })
         Apply-OnlineStatusStyle -Label $lblOnline -State 'Checking'
-        $toolTip.SetToolTip($lblOnline, 'Shows whether this printer is reachable on the network. Click to refresh.')
+        $toolTip.SetToolTip($lblOnline, 'Click to refresh printer online/offline status.')
         $card.Controls.Add($lblOnline)
 
         $lblStatus = New-Object System.Windows.Forms.Label
