@@ -7,7 +7,7 @@ mode con: cols=64 lines=9 >nul 2>&1
 set "CITS_PS_SCRIPT=%~dp0_System\Install-Printers.ps1"
 
 if not exist "%CITS_PS_SCRIPT%" (
-    echo Required setup files are missing from this DVD. Please contact CITS.
+    echo Required setup files are missing from this DVD. Please contact CITS - chamara@sjp.ac.lk.
     pause
     exit /b 1
 )

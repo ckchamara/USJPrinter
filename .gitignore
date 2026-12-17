@@ -3,7 +3,13 @@ Admin_Tools/*
 !Admin_Tools/Build-DepartmentCD.cmd
 !Admin_Tools/Build-DepartmentCD.ps1
 
-# Windows / temporary files
+# Ignore printer driver packages copied into CD_Package/_System/Drivers/
+CD_Package/_System/Drivers/*
+!CD_Package/_System/Drivers/README.txt
+
+# Windows / temporary / build files
 Thumbs.db
 Desktop.ini
 *.tmp
+*.iso
+*.log
